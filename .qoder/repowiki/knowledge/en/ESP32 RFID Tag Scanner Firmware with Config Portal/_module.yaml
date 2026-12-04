@@ -1,6 +1,6 @@
 schema_version: 1
 module_path: ""
-title: ESP32 RFID Tag Reader Firmware (PlatformIO Arduino Sketch)
+title: ESP32 RFID Tag Scanner Firmware with Config Portal
 scope:
     - scripts/
     - src/

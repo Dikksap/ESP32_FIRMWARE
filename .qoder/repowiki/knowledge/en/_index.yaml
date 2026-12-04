@@ -3,11 +3,11 @@ schema_version: 1
 locale: en-US
 branch: master
 nodes_managed: true
-exported_at: "2026-12-04T18:05:28Z"
+exported_at: "2026-12-04T18:25:37Z"
 modules:
     "":
-        dir_name: ESP32 RFID Tag Reader Firmware (PlatformIO Arduino Sketch)
-        title: ESP32 RFID Tag Reader Firmware (PlatformIO Arduino Sketch)
+        dir_name: ESP32 RFID Tag Scanner Firmware with Config Portal
+        title: ESP32 RFID Tag Scanner Firmware with Config Portal
         scope:
             - scripts/
             - src/

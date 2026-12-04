@@ -1,6 +1,0 @@
-- Hardware pins and timing constants are declared as `#define` macros near their usage site (e.g. `LCD_SDA`/`LCD_SCL`, `RFID_RX`/`RFID_TX`, `SCAN_INTERVAL`, `HEARTBIT_INTERVAL`).
-- State is held in module-level globals (e.g. `lastEPC`, `lastRSSI`, `lastPC`, `counter`, `serverStatus`) rather than being passed through function parameters.
-- Non-blocking periodic behavior uses `millis()` comparisons against interval globals (`lastLCDUpdate`, `lastHeartbeat`, `lastWiFiCheck`) instead of `delay()` loops.
-- Serial diagnostics use `Serial.printf("[TAG] ...", ...)` style messages with bracketed prefixes like `[WIFI]`, `[HTTP]`, `[RFID]`, `[PARSER]`, `[HEARTBEAT]`.
-- Configuration is encapsulated in a `struct AppConfig` with an `isValid()` member, and persistence is exposed through a `ConfigStore` namespace (`load/save/clear`).
-- Public C++ interfaces are split into `.h` header + `.cpp` implementation pairs (`app_config`, `config_portal`) with include guards.

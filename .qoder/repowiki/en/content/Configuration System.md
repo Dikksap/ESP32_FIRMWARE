@@ -3,7 +3,21 @@
 <cite>
 **Referenced Files in This Document**
 - [main.cpp](file://src/main.cpp)
+- [app_config.h](file://src/app_config.h)
+- [app_config.cpp](file://src/app_config.cpp)
+- [config_portal.h](file://src/config_portal.h)
+- [config_portal.cpp](file://src/config_portal.cpp)
+- [platformio.ini](file://platformio.ini)
+- [server.js](file://server.js)
 </cite>
+
+## Update Summary
+**Changes Made**
+- Updated dependency analysis to reflect ArduinoJson library integration (^7.0.4)
+- Added detailed documentation for NVS storage implementation
+- Enhanced web portal functionality documentation with route handlers
+- Updated architecture diagrams to show JSON communication protocol
+- Added comprehensive troubleshooting guide for configuration issues
 
 ## Table of Contents
 1. [Introduction](#introduction)
@@ -17,195 +31,270 @@
 9. [Conclusion](#conclusion)
 
 ## Introduction
-This document explains the configuration system for an ESP32-based RFID monitoring device. It focuses on how WiFi credentials and server URL are configured, how they are used to connect to a network, and how the device interacts with a backend server. The current implementation uses compile-time constants for configuration and does not include NVS persistence or a web configuration portal. Where relevant, this document describes what would be required to add NVS storage and a web portal, while clearly distinguishing existing behavior from proposed enhancements.
+This document explains the comprehensive configuration system for an ESP32-based RFID monitoring device. The system includes persistent configuration storage using NVS (Non-Volatile Storage), a web-based configuration portal with captive portal functionality, and robust JSON communication protocol between the ESP32 firmware and Node.js server. The current implementation uses compile-time constants for initial setup but provides runtime configuration through a web interface, with all settings persisted across device reboots.
 
 ## Project Structure
-The repository contains a single Arduino sketch that initializes hardware (LCD, RFID reader), connects to WiFi using hardcoded SSID and password, sends heartbeat and tag data to a server, and displays status on an LCD.
+The repository contains a complete ESP32 firmware implementation with modular configuration management:
 
 ```mermaid
 graph TB
-A["main.cpp"] --> B["WiFi Connection<br/>connectWiFi()"]
-A --> C["RFID Processing<br/>parseRFIDBuffer(), processFrame()"]
-A --> D["Server Communication<br/>sendRFIDToServer(), sendHeartbeat()"]
-A --> E["LCD Display<br/>initLCD(), updateLCD()"]
+A["main.cpp"] --> B["AppConfig<br/>Configuration Structure"]
+A --> C["ConfigPortal<br/>Web Interface"]
+A --> D["WiFi Connection<br/>connectWiFi()"]
+A --> E["RFID Processing<br/>parseRFIDBuffer(), processFrame()"]
+A --> F["Server Communication<br/>sendRFIDToServer(), sendHeartbeat()"]
+B --> G["NVS Storage<br/>Preferences API"]
+C --> H["HTTP Routes<br/>/save, /test, /reset, /status"]
+F --> I["ArduinoJson<br/>JSON Parsing/Serialization"]
+J["platformio.ini"] --> K["ArduinoJson@^7.0.4<br/>Library Dependency"]
+L["server.js"] --> M["Node.js Server<br/>API Endpoints"]
 ```
 
 **Diagram sources**
-- [main.cpp:13-17](file://src/main.cpp#L13-L17)
-- [main.cpp:733-773](file://src/main.cpp#L733-L773)
-- [main.cpp:274-353](file://src/main.cpp#L274-L353)
-- [main.cpp:136-154](file://src/main.cpp#L136-L154)
-- [main.cpp:583-673](file://src/main.cpp#L583-L673)
+- [main.cpp:1-1419](file://src/main.cpp#L1-L1419)
+- [app_config.h:1-41](file://src/app_config.h#L1-L41)
+- [config_portal.h:1-34](file://src/config_portal.h#L1-L34)
+- [platformio.ini:1-14](file://platformio.ini#L1-L14)
+- [server.js:1-866](file://server.js#L1-L866)
 
 **Section sources**
-- [main.cpp:1-894](file://src/main.cpp#L1-L894)
+- [main.cpp:1-1419](file://src/main.cpp#L1-L1419)
 
 ## Core Components
-- Configuration constants:
-  - WiFi SSID and password are defined as compile-time constants.
-  - Server URL is defined as a compile-time constant.
-- WiFi connection:
-  - The device attempts to connect to the configured WiFi network during setup.
-- Server communication:
-  - Heartbeats and RFID tag data are sent to the configured server URL via HTTP POST.
-- LCD display:
-  - Shows connection status, IP address, RFID status, and server response codes.
 
-Key behaviors:
-- If WiFi is not connected, sending data to the server is skipped and status reflects offline state.
-- On successful HTTP responses (2xx), server status is updated accordingly; otherwise, error states are set.
+### Configuration Structure (AppConfig)
+The `AppConfig` structure serves as the central configuration container holding WiFi credentials and server URL:
+
+- **SSID**: WiFi network name (max 32 characters)
+- **WiFi Password**: Network password (max 64 characters)  
+- **Server URL**: Backend API endpoint (max 128 characters, must start with http:// or https://)
+
+### NVS Storage Implementation
+Persistent configuration storage using ESP32's Non-Volatile Storage:
+
+- **Namespace**: "rfidcfg" for isolated configuration data
+- **Keys**: ssid, pass, url for individual configuration parameters
+- **Validation**: Built-in validation ensures data integrity before saving
+- **Persistence**: Survives device reboots and power cycles
+
+### Web Configuration Portal
+Interactive web interface for runtime configuration:
+
+- **Access Point**: Creates hotspot "RSV-RFID-SETUP" at 192.168.4.1
+- **Captive Portal**: Automatic redirection to configuration page
+- **Route Handlers**: /save, /test, /reset, /status, /scan endpoints
+- **Form Validation**: Real-time validation with user feedback
+
+### JSON Communication Protocol
+Robust JSON-based communication between ESP32 and server:
+
+- **ESP32 → Server**: Heartbeats, RFID data, status updates
+- **Server → ESP32**: Scan commands, mode control, sequence numbers
+- **Error Handling**: Comprehensive error codes and retry logic
 
 **Section sources**
-- [main.cpp:13-17](file://src/main.cpp#L13-L17)
-- [main.cpp:733-773](file://src/main.cpp#L733-L773)
-- [main.cpp:274-353](file://src/main.cpp#L274-L353)
-- [main.cpp:160-268](file://src/main.cpp#L160-L268)
+- [app_config.h:18-26](file://src/app_config.h#L18-L26)
+- [app_config.cpp:34-55](file://src/app_config.cpp#L34-L55)
+- [config_portal.h:12-33](file://src/config_portal.h#L12-L33)
 
 ## Architecture Overview
-At runtime, the device:
-- Initializes peripherals (Serial, LCD, RFID).
-- Connects to WiFi using static credentials.
-- Periodically scans RFID tags and sends results to the server.
-- Displays operational status on the LCD.
+
+The configuration system operates in two primary modes with seamless transitions:
 
 ```mermaid
 sequenceDiagram
-participant MCU as "ESP32"
-participant WiFi as "WiFi Module"
+participant User as "User Browser"
+participant AP as "ESP32 Access Point"
+participant Portal as "Web Portal"
+participant NVS as "NVS Storage"
 participant Server as "Backend Server"
-participant LCD as "LCD I2C"
-MCU->>MCU : setup()
-MCU->>LCD : initLCD()
-MCU->>WiFi : connectWiFi()
-WiFi-->>MCU : Connected or Timeout
-loop Main Loop
-MCU->>MCU : readRFID()
-MCU->>MCU : parseRFIDBuffer()
-MCU->>MCU : processFrame()
-alt WiFi Connected
-MCU->>Server : sendRFIDToServer(...)
-Server-->>MCU : HTTP Response
-MCU->>LCD : updateLCD()
-else Not Connected
-MCU->>LCD : updateLCD()
-end
-end
+Note over User,Server : Initial Setup Phase
+User->>AP : Connect to RSV-RFID-SETUP
+AP->>Portal : Serve configuration page
+User->>Portal : Submit WiFi credentials & server URL
+Portal->>Portal : Validate configuration
+Portal->>NVS : Save to NVS storage
+Portal->>AP : Disconnect from AP
+User->>Server : Device connects and sends heartbeat
+Note over User,Server : Normal Operation
+Server->>Portal : Send scan commands via HTTP GET
+Portal->>Server : Acknowledge with sequence number
+Server->>Portal : RFID data via HTTP POST
+Portal->>NVS : Update status counters
 ```
 
 **Diagram sources**
-- [main.cpp:805-848](file://src/main.cpp#L805-L848)
-- [main.cpp:733-773](file://src/main.cpp#L733-L773)
-- [main.cpp:583-673](file://src/main.cpp#L583-L673)
-- [main.cpp:274-353](file://src/main.cpp#L274-L353)
-- [main.cpp:160-268](file://src/main.cpp#L160-L268)
+- [main.cpp:1273-1332](file://src/main.cpp#L1273-L1332)
+- [config_portal.cpp:698-742](file://src/config_portal.cpp#L698-L742)
+- [app_config.cpp:59-75](file://src/app_config.cpp#L59-L75)
+
+### Mode Transition Flow
+
+```mermaid
+flowchart TD
+Start(["Device Boot"]) --> LoadConfig{"Load from NVS?"}
+LoadConfig --> |Yes| Validate{"Valid Config?"}
+LoadConfig --> |No| EnterConfig["Enter CONFIG Mode"]
+Validate --> |Yes| ConnectWiFi["Connect to WiFi"]
+Validate --> |No| EnterConfig
+ConnectWiFi --> |Success| EnterScan["Enter SCAN Mode"]
+ConnectWiFi --> |Failed| EnterConfig
+EnterScan --> Running["Normal Operation"]
+EnterConfig --> Portal["Web Portal Active"]
+Portal --> SaveConfig{"Save Successful?"}
+SaveConfig --> |Yes| ConnectWiFi
+SaveConfig --> |No| Portal
+```
+
+**Diagram sources**
+- [main.cpp:1273-1332](file://src/main.cpp#L1273-L1332)
+- [main.cpp:1088-1157](file://src/main.cpp#L1088-L1157)
 
 ## Detailed Component Analysis
 
-### Configuration Constants and Usage
-- WiFi SSID and password are declared as constants and passed to the WiFi connection routine.
-- Server URL is a constant used when constructing HTTP requests.
+### Configuration Constants and Structure
+The AppConfig structure provides type-safe configuration management with built-in validation:
 
-Implications:
-- Changing credentials requires recompiling the firmware.
-- There is no runtime configuration UI or persistent storage in the current code.
-
-**Section sources**
-- [main.cpp:13-17](file://src/main.cpp#L13-L17)
-- [main.cpp:733-773](file://src/main.cpp#L733-L773)
-- [main.cpp:274-353](file://src/main.cpp#L274-L353)
-
-### WiFi Connection Flow
-- The device sets WiFi mode to station and attempts to connect with a timeout.
-- On success, it logs the local IP; on failure, it reports inability to connect.
-- A periodic check attempts reconnection if disconnected.
-
-```mermaid
-flowchart TD
-Start(["Connect WiFi"]) --> SetMode["Set WiFi Mode STA"]
-SetMode --> Begin["Begin Connection with SSID/Password"]
-Begin --> Wait{"Connected within timeout?"}
-Wait --> |Yes| Success["Log IP and Continue"]
-Wait --> |No| Fail["Report Not Connected"]
-Success --> End(["Done"])
-Fail --> End
+```cpp
+struct AppConfig {
+  String ssid;           // WiFi network name
+  String wifiPassword;   // WiFi password  
+  String serverUrl;      // Backend API endpoint
+  
+  bool isValid() const;  // Validation method
+};
 ```
 
-**Diagram sources**
-- [main.cpp:733-773](file://src/main.cpp#L733-L773)
+Key features:
+- **Length Constraints**: SSID ≤ 32 chars, Password ≤ 64 chars, URL ≤ 128 chars
+- **URL Validation**: Must start with http:// or https://
+- **Type Safety**: String-based for flexibility with proper bounds checking
 
 **Section sources**
-- [main.cpp:733-773](file://src/main.cpp#L733-L773)
-- [main.cpp:779-799](file://src/main.cpp#L779-L799)
+- [app_config.h:18-26](file://src/app_config.h#L18-L26)
+- [app_config.cpp:34-55](file://src/app_config.cpp#L34-L55)
 
-### Server Communication and Status Handling
-- Data is posted as JSON with fields including device identity, status, counters, RFID details, and raw frame.
-- HTTP response codes determine server status updates.
-- If WiFi is not connected, transmission is skipped and status reflects offline.
+### NVS Storage Implementation
+The NVS layer provides reliable persistent storage using ESP32's Preferences API:
 
-```mermaid
-flowchart TD
-Entry(["sendRFIDToServer"]) --> CheckWiFi{"WiFi Connected?"}
-CheckWiFi --> |No| Offline["Set Status 'WIFI OFFLINE'"]
-CheckWiFi --> |Yes| BuildJSON["Build JSON Payload"]
-BuildJSON --> Post["HTTP POST to SERVER_URL"]
-Post --> CodeCheck{"HTTP Code >= 200 && < 300?"}
-CodeCheck --> |Yes| Success["Set Status 'SEND SUCCESS'"]
-CodeCheck --> |No| Error["Set Status 'HTTP ERROR' or 'SERVER ERROR'"]
-Offline --> Exit(["Exit"])
-Success --> Exit
-Error --> Exit
+```cpp
+namespace ConfigStore {
+  bool load(AppConfig& config);    // Read from NVS
+  bool save(const AppConfig& config); // Write to NVS
+  void clear();                    // Clear all config
+}
 ```
 
-**Diagram sources**
-- [main.cpp:274-353](file://src/main.cpp#L274-L353)
+Storage characteristics:
+- **Namespace Isolation**: Dedicated "rfidcfg" namespace prevents conflicts
+- **Atomic Operations**: All-or-nothing save operations ensure consistency
+- **Error Handling**: Comprehensive error reporting for storage failures
+- **Memory Management**: Efficient string storage with proper cleanup
 
 **Section sources**
-- [main.cpp:274-353](file://src/main.cpp#L274-L353)
+- [app_config.cpp:57-122](file://src/app_config.cpp#L57-L122)
 
-### RFID Parsing and Validation
-- Incoming bytes are buffered and parsed into frames with header, length, payload, CRC, and end marker checks.
-- Invalid frames are discarded; valid inventory frames extract RSSI, PC, and EPC.
-- Validated data is then sent to the server if WiFi is available.
+### Web Configuration Portal
+The web portal provides a user-friendly interface for configuration management:
 
-```mermaid
-flowchart TD
-Read(["readRFID"]) --> Buffer["Append Bytes to Buffer"]
-Buffer --> Parse["parseRFIDBuffer()"]
-Parse --> Header{"Header == 0xBB?"}
-Header --> |No| DropByte["Drop Byte and Continue"]
-Header --> |Yes| Length["Compute Expected Length"]
-Length --> Enough{"Enough Bytes?"}
-Enough --> |No| Wait["Wait for More Bytes"]
-Enough --> |Yes| EndMarker{"End Marker Valid?"}
-EndMarker --> |No| DropByte
-EndMarker --> |Yes| CRC{"CRC Matches?"}
-CRC --> |No| DropByte
-CRC --> |Yes| Process["processFrame()"]
-Process --> Send["sendRFIDToServer() if WiFi OK"]
+#### Route Handlers
+- **GET /**: Main configuration form with pre-filled values
+- **POST /save**: Validates and saves configuration to NVS
+- **POST /test**: Tests WiFi connection and server reachability
+- **POST /reset**: Clears all stored configuration
+- **GET /status**: Returns portal and connection status
+- **GET /scan**: Scans available WiFi networks
+
+#### Form Features
+- **Real-time Validation**: Client-side validation with visual feedback
+- **WiFi Scanner**: AJAX-powered network discovery
+- **Server Testing**: Live connectivity testing before saving
+- **Responsive Design**: Mobile-friendly interface
+
+**Section sources**
+- [config_portal.cpp:275-689](file://src/config_portal.cpp#L275-L689)
+
+### JSON Communication Protocol
+The system uses ArduinoJson library (^7.0.4) for efficient JSON parsing and serialization:
+
+#### ESP32 → Server Messages
+```json
+{
+  "device": "ESP32-DEVKIT-V1",
+  "status": "online",
+  "counter": 42,
+  "rfid": "E200000000000000",
+  "rssi": "FF",
+  "pc": "0000",
+  "raw": "BB0022...",
+  "event": "tag",
+  "scan": "multi",
+  "cmdSeq": 123
+}
 ```
 
-**Diagram sources**
-- [main.cpp:583-673](file://src/main.cpp#L583-L673)
-- [main.cpp:372-555](file://src/main.cpp#L372-L555)
-- [main.cpp:274-353](file://src/main.cpp#L274-L353)
+#### Server → ESP32 Commands
+```json
+{
+  "mode": "multi",
+  "single": false,
+  "seq": 124
+}
+```
+
+#### Error Handling
+- **Deserialization Errors**: Graceful handling of malformed JSON
+- **Network Timeouts**: Configurable timeout values for reliability
+- **Retry Logic**: Automatic reconnection attempts
+- **Status Codes**: HTTP status codes indicate success/failure
 
 **Section sources**
-- [main.cpp:583-673](file://src/main.cpp#L583-L673)
-- [main.cpp:372-555](file://src/main.cpp#L372-L555)
+- [main.cpp:337-439](file://src/main.cpp#L337-L439)
+- [main.cpp:509-587](file://src/main.cpp#L509-L587)
 
-### LCD Status Updates
-- The LCD cycles through pages showing system name, WiFi status, IP address, RFID readiness, last EPC, RSSI/PC, server status, and HTTP response code.
+### WiFi Connection Management
+Robust WiFi connection handling with automatic reconnection:
+
+```cpp
+bool connectWiFi(const AppConfig& cfg) {
+  // Check existing connection
+  // Set STA mode
+  // Begin connection with credentials
+  // Timeout handling (20 seconds)
+  // Status logging and IP assignment
+}
+```
+
+Features:
+- **Connection Caching**: Avoids reconnection if already connected
+- **Timeout Protection**: Prevents indefinite blocking
+- **Status Monitoring**: Periodic connection health checks
+- **Recovery Logic**: Automatic reconnection on disconnection
 
 **Section sources**
-- [main.cpp:136-154](file://src/main.cpp#L136-L154)
-- [main.cpp:160-268](file://src/main.cpp#L160-L268)
+- [main.cpp:997-1056](file://src/main.cpp#L997-L1056)
+- [main.cpp:1062-1082](file://src/main.cpp#L1062-L1082)
 
 ## Dependency Analysis
-- main.cpp depends on:
-  - Arduino core and WiFi library for connectivity.
-  - HTTPClient for server communication.
-  - LiquidCrystal_I2C for LCD output.
-  - HardwareSerial for RFID communication.
+
+### PlatformIO Dependencies
+The project uses PlatformIO for build management with specific library dependencies:
+
+```ini
+lib_deps =
+    marcoschwartz/LiquidCrystal_I2C@^1.1.4
+    bblanchon/ArduinoJson@^7.0.4
+```
+
+#### Core Dependencies
+- **ArduinoJson (^7.0.4)**: JSON parsing and serialization for ESP32-server communication
+- **LiquidCrystal_I2C (^1.1.4)**: LCD display driver for status information
+- **ESP32 Core Libraries**: WiFi, HTTPClient, WebServer, Preferences APIs
+
+#### Library Integration
+- **JSON Serialization**: Used for both outgoing messages and incoming command parsing
+- **Memory Optimization**: ArduinoJson v7 provides improved memory efficiency
+- **Type Safety**: Compile-time type checking for JSON fields
 
 ```mermaid
 graph LR
@@ -213,49 +302,182 @@ Main["main.cpp"] --> WiFiLib["WiFi Library"]
 Main --> HTTP["HTTPClient"]
 Main --> LCD["LiquidCrystal_I2C"]
 Main --> SerialHW["HardwareSerial (UART2)"]
+Main --> JsonLib["ArduinoJson"]
+Main --> PrefLib["Preferences (NVS)"]
+ConfigPortal["config_portal.cpp"] --> WebServer["WebServer"]
+ConfigPortal --> DNS["DNSServer"]
+ConfigPortal --> JsonLib
 ```
 
 **Diagram sources**
-- [main.cpp:1-7](file://src/main.cpp#L1-L7)
+- [main.cpp:1-11](file://src/main.cpp#L1-L11)
+- [config_portal.cpp:1-6](file://src/config_portal.cpp#L1-L6)
+- [platformio.ini:7-9](file://platformio.ini#L7-L9)
 
 **Section sources**
-- [main.cpp:1-7](file://src/main.cpp#L1-L7)
+- [platformio.ini:1-14](file://platformio.ini#L1-L14)
+- [main.cpp:1-11](file://src/main.cpp#L1-L11)
 
 ## Performance Considerations
-- Avoid blocking delays in loops; use millis() for non-blocking timing (already used for scan, heartbeat, WiFi check, and LCD updates).
-- Keep JSON payloads minimal to reduce memory usage and transmission time.
-- Ensure buffer sizes accommodate maximum expected frame lengths to prevent overflows.
 
-[No sources needed since this section provides general guidance]
+### Memory Management
+- **String Optimization**: Use `reserve()` for string building to minimize allocations
+- **JSON Buffer Sizing**: Pre-allocate JSON buffers based on expected payload size
+- **NVS Usage**: Minimize write operations by batching configuration changes
+- **WiFi Scanning**: Limit scan frequency to reduce power consumption
+
+### Network Efficiency
+- **Connection Reuse**: Maintain persistent HTTP connections where possible
+- **Payload Minimization**: Only send essential data in JSON payloads
+- **Polling Intervals**: Optimize polling intervals based on operational requirements
+- **Error Recovery**: Implement exponential backoff for failed requests
+
+### CPU Optimization
+- **Non-blocking Operations**: Use millis() instead of delay() for time-sensitive operations
+- **Interrupt Handling**: Proper interrupt service routines for RFID data processing
+- **LCD Updates**: Throttle LCD refresh rates to prevent excessive updates
+- **Button Debouncing**: Hardware debouncing for setup button input
 
 ## Troubleshooting Guide
-Common issues and resolutions:
-- Cannot connect to WiFi:
-  - Verify SSID and password constants match the target network.
-  - Check router settings and signal strength.
-  - Observe serial logs for connection attempts and timeouts.
-- No data sent to server:
-  - Confirm WiFi is connected before sending.
-  - Validate SERVER_URL and ensure the server is reachable.
-  - Inspect HTTP response codes and error messages.
-- RFID parsing errors:
-  - Check cable connections and UART baud rate.
-  - Review CRC validation logs for mismatches.
-  - Ensure frame boundaries and end markers are correct.
+
+### Configuration Issues
+
+#### Cannot Connect to WiFi
+**Symptoms**: Device stays in CONFIG mode indefinitely
+**Causes**:
+- Incorrect SSID or password
+- WiFi network not broadcasting
+- Signal strength too weak
+- Router security settings incompatible
+
+**Resolution**:
+1. Verify SSID spelling and case sensitivity
+2. Check WiFi signal strength (RSSI)
+3. Ensure router allows WPA2/WPA3 connections
+4. Test credentials manually on another device
+
+#### Server Connection Failures
+**Symptoms**: HTTP errors when sending data to server
+**Causes**:
+- Invalid server URL format
+- Network unreachable from WiFi network
+- Firewall blocking outbound connections
+- Server authentication required
+
+**Resolution**:
+1. Validate URL format: `http://ip:port/api/esp32`
+2. Test server accessibility from same network
+3. Check firewall rules and port availability
+4. Verify server authentication requirements
+
+### NVS Storage Problems
+
+#### Configuration Not Persisting
+**Symptoms**: Settings lost after reboot
+**Causes**:
+- NVS partition corruption
+- Insufficient flash space
+- Invalid configuration data
+
+**Resolution**:
+1. Clear NVS using reset function
+2. Verify sufficient flash space
+3. Validate configuration constraints
+4. Check serial logs for NVS errors
+
+#### Web Portal Access Issues
+**Symptoms**: Cannot access configuration page
+**Causes**:
+- Wrong IP address
+- Browser caching issues
+- DNS resolution problems
+- Captive portal interference
+
+**Resolution**:
+1. Connect directly to AP IP: 192.168.4.1
+2. Clear browser cache and cookies
+3. Try different browser or incognito mode
+4. Disable captive portal detection temporarily
+
+### JSON Communication Errors
+
+#### Parsing Failures
+**Symptoms**: JSON deserialization errors in serial monitor
+**Causes**:
+- Malformed JSON from server
+- Incomplete data transmission
+- Version incompatibility
+- Encoding issues
+
+**Resolution**:
+1. Validate JSON structure on server side
+2. Check for incomplete transmissions
+3. Ensure consistent ArduinoJson versions
+4. Verify UTF-8 encoding throughout pipeline
+
+#### Command Execution Issues
+**Symptoms**: Commands not executed or wrong behavior
+**Causes**:
+- Sequence number mismatch
+- Invalid command format
+- Timing issues
+- State synchronization problems
+
+**Resolution**:
+1. Verify sequence number incrementation
+2. Validate command JSON structure
+3. Check timing intervals
+4. Implement state machine debugging
+
+### Hardware Issues
+
+#### RFID Reader Problems
+**Symptoms**: No RFID data received
+**Causes**:
+- UART connection issues
+- Power supply problems
+- Antenna positioning
+- Reader initialization failure
+
+**Resolution**:
+1. Check UART wiring and baud rate
+2. Verify adequate power supply
+3. Reposition antenna for optimal reception
+4. Monitor serial output for reader errors
+
+#### LCD Display Issues
+**Symptoms**: Blank or garbled display
+**Causes**:
+- I2C address mismatch
+- Wiring problems
+- Power issues
+- Library version conflicts
+
+**Resolution**:
+1. Verify I2C address (0x27)
+2. Check SDA/SCL wiring
+3. Ensure stable 5V power
+4. Update LiquidCrystal_I2C library
 
 **Section sources**
-- [main.cpp:733-773](file://src/main.cpp#L733-L773)
-- [main.cpp:274-353](file://src/main.cpp#L274-L353)
-- [main.cpp:583-673](file://src/main.cpp#L583-L673)
+- [main.cpp:997-1056](file://src/main.cpp#L997-L1056)
+- [app_config.cpp:57-122](file://src/app_config.cpp#L57-L122)
+- [config_portal.cpp:470-632](file://src/config_portal.cpp#L470-L632)
 
 ## Conclusion
-The current configuration approach relies on compile-time constants for WiFi credentials and server URL. There is no NVS persistence or web configuration portal implemented in the provided codebase. To enable runtime configuration and persistence, consider adding:
-- An AppConfig structure to hold SSID, password, and server URL.
-- NVS functions to save and load configuration across reboots.
-- A web portal with access point setup, captive portal handling, and HTML forms for saving, testing, resetting, and checking status.
-- Validation routines to ensure data integrity before writing to NVS.
-- Mode transition callbacks to switch between CONFIG and SCAN modes based on user actions.
 
-These enhancements would improve usability and flexibility without altering the existing core functionality.
+The configuration system provides a comprehensive solution for ESP32-based RFID monitoring devices with persistent storage, web-based configuration, and robust JSON communication. The integration of ArduinoJson library (^7.0.4) enables efficient JSON parsing and serialization for reliable ESP32-server communication.
 
-[No sources needed since this section summarizes without analyzing specific files]
+Key achievements:
+- **Persistent Configuration**: NVS storage ensures settings survive reboots
+- **User-Friendly Interface**: Web portal simplifies configuration management
+- **Robust Communication**: JSON protocol with error handling and retry logic
+- **Modular Architecture**: Clean separation of concerns across components
+
+Future enhancements could include:
+- OTA firmware updates through the web portal
+- Multi-device management capabilities
+- Advanced analytics and reporting features
+- Enhanced security with authentication and encryption
+
+The system demonstrates best practices for embedded IoT applications with attention to memory efficiency, error handling, and user experience.

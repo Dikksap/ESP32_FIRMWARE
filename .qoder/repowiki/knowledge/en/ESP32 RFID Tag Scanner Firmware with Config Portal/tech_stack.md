@@ -1,0 +1,1 @@
+ESP32 + Arduino framework via PlatformIO (`espressif32` platform, `arduino` framework, board `esp32dev`); LiquidCrystal_I2C library for the 16x2 display; ArduinoJson v7 for JSON serialization/deserialization; ESP-IDF toolchain whose response files and `-iprefix` flags are expanded by the custom SCons `post:` script.
