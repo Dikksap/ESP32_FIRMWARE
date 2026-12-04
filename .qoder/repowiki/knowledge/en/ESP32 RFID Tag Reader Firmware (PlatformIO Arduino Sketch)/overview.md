@@ -1,0 +1,1 @@
+ESP32 firmware that polls an EL-UHF-RMT01 RFID reader over UART, filters duplicate EPCs, and POSTs tag data to a remote server, with a captive-portal configuration mode for WiFi credentials.

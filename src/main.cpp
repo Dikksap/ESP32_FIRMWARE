@@ -4,38 +4,18 @@
 #include <HTTPClient.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
+#include <ArduinoJson.h>
 #include <string.h>
 
-#include "app_config.h"
-#include "config_portal.h"
-
 // ==================================================
-// KONFIGURASI (DARI NVS / MODE SETTING)
+// KONFIGURASI WIFI
 // ==================================================
 
-AppConfig config;
+const char* WIFI_SSID = "Good Assembly";
+const char* WIFI_PASSWORD = "rsvjuara2025";
 
-// ==================================================
-// MODE SISTEM
-// ==================================================
-
-enum SystemMode {
-  MODE_CONFIG,
-  MODE_SCAN
-};
-
-SystemMode currentMode = MODE_CONFIG;
-
-// ==================================================
-// TOMBOL MASUK MODE SETTING (LONG PRESS)
-// ==================================================
-
-#define BUTTON_PIN 0
-
-const unsigned long BUTTON_HOLD_TIME = 3000;
-
-bool buttonHeld = false;
-unsigned long buttonHoldStart = 0;
+const char* SERVER_URL =
+  "http://192.168.1.207:3000/api/esp32";
 
 // ==================================================
 // LCD I2C 16x2
@@ -50,7 +30,6 @@ const unsigned long LCD_INTERVAL = 3000;
 
 unsigned long lastLCDUpdate = 0;
 uint8_t lcdPage = 0;
-uint8_t configLcdPage = 0;
 
 // ==================================================
 // RFID EL-UHF-RMT01
@@ -74,6 +53,29 @@ const uint8_t SINGLE_INVENTORY[] = {
 const unsigned long SCAN_INTERVAL = 700;
 const unsigned long HEARTBEAT_INTERVAL = 5000;
 const unsigned long WIFI_CHECK_INTERVAL = 5000;
+
+const unsigned long COMMAND_POLL_INTERVAL = 1000;
+const unsigned long SINGLE_SCAN_TIMEOUT = 2500;
+
+// ==================================================
+// MODE SCAN YANG DIKENDALIKAN SERVER
+// ==================================================
+
+enum ServerScanMode {
+  SCAN_IDLE,
+  SCAN_MULTI
+};
+
+ServerScanMode serverScanMode = SCAN_IDLE;
+
+bool singlePending = false;
+bool singleScanActive = false;
+
+uint32_t serverCommandSeq = 0;
+bool commandSynced = false;
+
+unsigned long singleScanStart = 0;
+unsigned long lastCommandPoll = 0;
 
 // ==================================================
 // BUFFER RFID
@@ -107,81 +109,6 @@ String serverStatus = "WAITING";
 int lastHTTPCode = 0;
 
 bool readerReady = false;
-
-// ==================================================
-// FILTER EPC DUPLIKAT
-// ==================================================
-
-// EPC yang sama tidak dikirim ulang sebelum TTL habis (ms)
-
-const unsigned long EPC_DUPLICATE_TTL = 5000;
-
-#define EPC_FILTER_SLOTS 10
-
-String epcFilterTag[EPC_FILTER_SLOTS];
-unsigned long epcFilterTime[EPC_FILTER_SLOTS];
-
-uint8_t epcFilterNext = 0;
-
-void resetEpcFilter() {
-
-  for (uint8_t i = 0; i < EPC_FILTER_SLOTS; i++) {
-
-    epcFilterTag[i] = "";
-    epcFilterTime[i] = 0;
-  }
-
-  epcFilterNext = 0;
-}
-
-// true = EPC masih dalam masa TTL, jangan dikirim
-
-bool isDuplicateEpc(const String& epc) {
-
-  const unsigned long now = millis();
-
-  for (uint8_t i = 0; i < EPC_FILTER_SLOTS; i++) {
-
-    if (
-      epcFilterTag[i].length() == 0 ||
-      epcFilterTag[i] != epc
-    ) {
-      continue;
-    }
-
-    const unsigned long elapsed =
-      now - epcFilterTime[i];
-
-    if (elapsed < EPC_DUPLICATE_TTL) {
-
-      Serial.printf(
-        "[RFID] EPC duplikat diabaikan (%lu ms)\n",
-        elapsed
-      );
-
-      return true;
-    }
-
-    // TTL habis: EPC boleh dikirim lagi
-
-    epcFilterTime[i] = now;
-
-    return false;
-  }
-
-  // EPC baru: pakai slot berikutnya secara bergilir
-
-  epcFilterTag[epcFilterNext] = epc;
-  epcFilterTime[epcFilterNext] = now;
-
-  epcFilterNext++;
-
-  if (epcFilterNext >= EPC_FILTER_SLOTS) {
-    epcFilterNext = 0;
-  }
-
-  return false;
-}
 
 // ==================================================
 // BYTE TO HEX
@@ -355,66 +282,29 @@ void updateLCD() {
       }
 
       break;
+
+    case 7:
+
+      lcd.setCursor(0, 0);
+      lcd.print("SCAN MODE");
+
+      lcd.setCursor(0, 1);
+
+      if (singleScanActive) {
+        lcd.print("SINGLE");
+      } else if (serverScanMode == SCAN_MULTI) {
+        lcd.print("MULTI SCAN");
+      } else {
+        lcd.print("IDLE");
+      }
+
+      break;
   }
 
   lcdPage++;
 
-  if (lcdPage > 6) {
+  if (lcdPage > 7) {
     lcdPage = 0;
-  }
-}
-
-// ==================================================
-// LCD MODE SETTING
-// ==================================================
-
-void updateConfigLCD() {
-
-  if (millis() - lastLCDUpdate < LCD_INTERVAL) {
-    return;
-  }
-
-  lastLCDUpdate = millis();
-
-  lcd.clear();
-
-  switch (configLcdPage) {
-
-    case 0:
-
-      lcd.setCursor(0, 0);
-      lcd.print("SETUP MODE");
-
-      lcd.setCursor(0, 1);
-      lcd.print(SETUP_AP_SSID);
-
-      break;
-
-    case 1:
-
-      lcd.setCursor(0, 0);
-      lcd.print("HOTSPOT IP");
-
-      lcd.setCursor(0, 1);
-      lcd.print(WiFi.softAPIP().toString());
-
-      break;
-
-    case 2:
-
-      lcd.setCursor(0, 0);
-      lcd.print("BUKA BROWSER");
-
-      lcd.setCursor(0, 1);
-      lcd.print(SETUP_AP_IP);
-
-      break;
-  }
-
-  configLcdPage++;
-
-  if (configLcdPage > 2) {
-    configLcdPage = 0;
   }
 }
 
@@ -426,7 +316,8 @@ void sendRFIDToServer(
   String epc,
   String rssi,
   String pc,
-  String rawFrame
+  String rawFrame,
+  const char* event = "heartbeat"
 ) {
 
   if (WiFi.status() != WL_CONNECTED) {
@@ -438,18 +329,9 @@ void sendRFIDToServer(
     return;
   }
 
-  if (config.serverUrl.length() == 0) {
-
-    Serial.println("[HTTP] URL server belum diatur");
-
-    serverStatus = "NO SERVER URL";
-
-    return;
-  }
-
   HTTPClient http;
 
-  http.begin(config.serverUrl);
+  http.begin(SERVER_URL);
 
   http.addHeader(
     "Content-Type",
@@ -466,7 +348,20 @@ void sendRFIDToServer(
   json += "\"rfid\":\"" + epc + "\",";
   json += "\"rssi\":\"" + rssi + "\",";
   json += "\"pc\":\"" + pc + "\",";
-  json += "\"raw\":\"" + rawFrame + "\"";
+  json += "\"raw\":\"" + rawFrame + "\",";
+
+  json += "\"event\":\"";
+  json += event;
+  json += "\",";
+
+  json += "\"scan\":\"";
+  json += (serverScanMode == SCAN_MULTI)
+    ? "multi"
+    : "idle";
+  json += "\",";
+
+  json += "\"cmdSeq\":";
+  json += String((unsigned long)serverCommandSeq);
 
   json += "}";
 
@@ -510,6 +405,173 @@ void sendRFIDToServer(
   }
 
   http.end();
+}
+
+// ==================================================
+// URL PERINTAH SERVER
+// ==================================================
+
+String buildCommandUrl() {
+
+  String base = String(SERVER_URL);
+
+  while (base.endsWith("/")) {
+    base.remove(base.length() - 1);
+  }
+
+  return base + "/command";
+}
+
+// ==================================================
+// TERAPKAN PERINTAH DARI SERVER
+// ==================================================
+
+void applyServerCommand(
+  const String& mode,
+  bool single,
+  uint32_t seq
+) {
+
+  // Nomor perintah sama = tidak ada perubahan
+  if (seq == serverCommandSeq && commandSynced) {
+    return;
+  }
+
+  serverCommandSeq = seq;
+  commandSynced = true;
+
+  const bool wasMulti =
+    (serverScanMode == SCAN_MULTI);
+
+  if (mode == "multi") {
+
+    serverScanMode = SCAN_MULTI;
+    singlePending = false;
+    singleScanActive = false;
+
+    lastScanRequest = millis();
+
+  } else {
+
+    serverScanMode = SCAN_IDLE;
+    singlePending = single;
+    singleScanActive = false;
+
+    // Buang sisa frame saat keluar dari mode multi
+    if (wasMulti) {
+      bufferLength = 0;
+    }
+  }
+
+  Serial.printf(
+    "[CMD] seq=%lu mode=%s single=%u\n",
+    (unsigned long)serverCommandSeq,
+    mode.c_str(),
+    (unsigned int)singlePending
+  );
+}
+
+// ==================================================
+// POLLING PERINTAH SERVER
+// ==================================================
+
+void pollServerCommand() {
+
+  static bool lastPollFailed = false;
+
+  if (
+    millis() - lastCommandPoll <
+    COMMAND_POLL_INTERVAL
+  ) {
+
+    return;
+  }
+
+  lastCommandPoll = millis();
+
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+
+  HTTPClient http;
+
+  http.setConnectTimeout(1200);
+  http.setTimeout(1500);
+
+  if (!http.begin(buildCommandUrl())) {
+
+    Serial.println("[CMD] URL perintah tidak valid");
+
+    return;
+  }
+
+  int httpCode = http.GET();
+
+  if (httpCode == 200) {
+
+    JsonDocument doc;
+
+    DeserializationError error =
+      deserializeJson(doc, http.getString());
+
+    if (error) {
+
+      Serial.printf(
+        "[CMD] JSON error: %s\n",
+        error.c_str()
+      );
+
+    } else {
+
+      const char* mode = doc["mode"] | "idle";
+
+      const bool single = doc["single"] | false;
+
+      const uint32_t seq = doc["seq"] | 0;
+
+      applyServerCommand(
+        String(mode),
+        single,
+        seq
+      );
+    }
+
+    lastPollFailed = false;
+
+  } else if (!lastPollFailed) {
+
+    Serial.printf(
+      "[CMD] Gagal ambil perintah (HTTP %d)\n",
+      httpCode
+    );
+
+    lastPollFailed = true;
+  }
+
+  http.end();
+}
+
+// ==================================================
+// SELESAIKAN SINGLE SCAN
+// ==================================================
+
+void finishSingleScan() {
+
+  if (!singleScanActive) {
+    return;
+  }
+
+  singleScanActive = false;
+
+  Serial.println("[SINGLE] Selesai tanpa tag");
+
+  sendRFIDToServer(
+    "",
+    "",
+    "",
+    "",
+    "single_done"
+  );
 }
 
 // ==================================================
@@ -571,6 +633,10 @@ void processFrame(
       Serial.println(
         "[RFID] Tidak ada tag terdeteksi"
       );
+
+      if (singleScanActive) {
+        finishSingleScan();
+      }
 
     } else {
 
@@ -655,15 +721,6 @@ void processFrame(
     lastRSSI = rssi;
     lastPC = pc;
 
-    // FILTER EPC DUPLIKAT
-
-    if (isDuplicateEpc(epc)) {
-
-      Serial.println("================================");
-
-      return;
-    }
-
     counter++;
 
     // SERIAL MONITOR
@@ -689,8 +746,11 @@ void processFrame(
       epc,
       rssi,
       pc,
-      rawFrame
+      rawFrame,
+      "tag"
     );
+
+    singleScanActive = false;
 
   }
 
@@ -899,36 +959,16 @@ void requestRFIDScan() {
 // KONEKSI WIFI
 // ==================================================
 
-bool connectWiFi(const AppConfig& cfg) {
-
-  if (!cfg.isValid()) {
-
-    Serial.println("[WIFI] Konfigurasi belum valid");
-
-    return false;
-  }
+void connectWiFi() {
 
   WiFi.mode(WIFI_STA);
 
-  if (
-    WiFi.status() == WL_CONNECTED &&
-    WiFi.SSID() == cfg.ssid
-  ) {
-
-    Serial.print("[WIFI] Sudah terhubung, IP: ");
-
-    Serial.println(WiFi.localIP());
-
-    return true;
-  }
-
   WiFi.begin(
-    cfg.ssid.c_str(),
-    cfg.wifiPassword.c_str()
+    WIFI_SSID,
+    WIFI_PASSWORD
   );
 
-  Serial.print("[WIFI] Menghubungkan ke ");
-  Serial.print(cfg.ssid);
+  Serial.print("[WIFI] Menghubungkan");
 
   unsigned long startAttempt = millis();
 
@@ -952,14 +992,13 @@ bool connectWiFi(const AppConfig& cfg) {
 
     Serial.println(WiFi.localIP());
 
-    return true;
+  } else {
+
+    Serial.println(
+      "[WIFI] Belum berhasil terhubung"
+    );
+
   }
-
-  Serial.println(
-    "[WIFI] Belum berhasil terhubung"
-  );
-
-  return false;
 }
 
 // ==================================================
@@ -989,118 +1028,12 @@ void checkWiFi() {
 }
 
 // ==================================================
-// MASUK MODE SCAN
-// ==================================================
-
-void enterScanMode() {
-
-  currentMode = MODE_SCAN;
-
-  stopConfigPortal();
-
-  WiFi.mode(WIFI_STA);
-
-  if (!connectWiFi(config)) {
-
-    Serial.println(
-      "[MODE] WiFi belum terhubung, mode scan tetap jalan"
-    );
-  }
-
-  // BERSIHKAN BUFFER RFID
-
-  while (RFID.available()) {
-    RFID.read();
-  }
-
-  bufferLength = 0;
-
-  resetEpcFilter();
-
-  // RESET TIMER
-
-  lcdPage = 0;
-
-  lastScanRequest = millis();
-  lastHeartbeat = millis();
-  lastWiFiCheck = millis();
-  lastLCDUpdate = millis() - LCD_INTERVAL;
-
-  lcd.clear();
-
-  Serial.println("[MODE] Mode scan aktif");
-}
-
-// ==================================================
-// MASUK MODE SETTING
-// ==================================================
-
-void enterConfigMode() {
-
-  currentMode = MODE_CONFIG;
-
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print("SETUP MODE");
-
-  lcd.setCursor(0, 1);
-  lcd.print("Menyalakan AP..");
-
-  startConfigPortal(config, enterScanMode);
-
-  configLcdPage = 0;
-  lastLCDUpdate = millis() - LCD_INTERVAL;
-
-  Serial.println("[MODE] Mode setting aktif");
-}
-
-// ==================================================
-// DETEKSI LONG PRESS TOMBOL SETUP
-// ==================================================
-
-void checkSetupButton() {
-
-  const bool pressed = digitalRead(BUTTON_PIN) == LOW;
-
-  if (!pressed) {
-
-    buttonHeld = false;
-
-    return;
-  }
-
-  if (!buttonHeld) {
-
-    buttonHeld = true;
-    buttonHoldStart = millis();
-
-    Serial.println("[BUTTON] Tombol ditekan");
-
-    return;
-  }
-
-  if (millis() - buttonHoldStart < BUTTON_HOLD_TIME) {
-    return;
-  }
-
-  buttonHeld = false;
-
-  Serial.println(
-    "[BUTTON] Long press, pindah ke mode setting"
-  );
-
-  enterConfigMode();
-}
-
-// ==================================================
 // SETUP
 // ==================================================
 
 void setup() {
 
   Serial.begin(115200);
-
-  pinMode(BUTTON_PIN, INPUT_PULLUP);
 
   initLCD();
 
@@ -1121,42 +1054,30 @@ void setup() {
 
   readerReady = true;
 
-  // BACA KONFIGURASI DARI NVS
+  // WIFI
 
-  if (ConfigStore::load(config)) {
+  connectWiFi();
 
-    Serial.println("[CONFIG] Konfigurasi ditemukan");
+  // BERSIHKAN BUFFER
 
-    Serial.print("[CONFIG] SSID: ");
-    Serial.println(config.ssid);
-
-    Serial.print("[CONFIG] URL : ");
-    Serial.println(config.serverUrl);
-
-  } else {
-
-    Serial.println(
-      "[CONFIG] Belum ada konfigurasi valid"
-    );
+  while (RFID.available()) {
+    RFID.read();
   }
 
-  // TENTUKAN MODE AWAL
+  bufferLength = 0;
 
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print("CONNECTING WIFI");
+  // TIMER
 
-  if (
-    config.isValid() &&
-    connectWiFi(config)
-  ) {
+  lastScanRequest = millis();
+  lastHeartbeat = millis();
+  lastWiFiCheck = millis();
+  lastLCDUpdate = millis();
+  lastCommandPoll = millis();
 
-    enterScanMode();
-
-  } else {
-
-    enterConfigMode();
-  }
+  Serial.println(
+    "[SYSTEM] Mode scan awal: IDLE "
+    "(menunggu perintah server)"
+  );
 
   Serial.println("[SYSTEM] ESP32 siap");
 }
@@ -1166,19 +1087,6 @@ void setup() {
 // ==================================================
 
 void loop() {
-
-  // MODE SETTING: HANYA LAYANI WEB PORTAL
-
-  if (currentMode == MODE_CONFIG) {
-
-    loopConfigPortal();
-
-    updateConfigLCD();
-
-    return;
-  }
-
-  // MODE SCAN
 
   // 1. BACA RFID
 
@@ -1202,23 +1110,45 @@ void loop() {
     }
   }
 
-  // 4. SCAN RFID
+  // 4. PERINTAH DARI SERVER
 
-  if (
-    millis() - lastScanRequest >=
-    SCAN_INTERVAL
-  ) {
+  pollServerCommand();
 
-    lastScanRequest = millis();
+  // 5. SCAN RFID SESUAI PERINTAH SERVER
+
+  if (serverScanMode == SCAN_MULTI) {
+
+    if (
+      millis() - lastScanRequest >=
+      SCAN_INTERVAL
+    ) {
+
+      lastScanRequest = millis();
+
+      requestRFIDScan();
+    }
+
+  } else if (singlePending && !singleScanActive) {
+
+    singlePending = false;
+    singleScanActive = true;
+    singleScanStart = millis();
 
     requestRFIDScan();
   }
 
-  // 5. CEK WIFI
+  // 6. BATAS WAKTU SINGLE SCAN
+
+  if (
+    singleScanActive &&
+    millis() - singleScanStart >=
+    SINGLE_SCAN_TIMEOUT
+  ) {
+
+    finishSingleScan();
+  }
+
+  // 7. CEK WIFI
 
   checkWiFi();
-
-  // 6. TOMBOL SETUP (LONG PRESS)
-
-  checkSetupButton();
 }

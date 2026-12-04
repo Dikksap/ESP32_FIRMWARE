@@ -1,0 +1,12 @@
+schema_version: 1
+module_path: ""
+title: ESP32 RFID Tag Reader Firmware (PlatformIO Arduino Sketch)
+scope:
+    - scripts/
+    - src/
+    - .gitignore
+    - platformio.ini
+    - compile_commands.json
+source_files: []
+depends_on: []
+related_to: []
