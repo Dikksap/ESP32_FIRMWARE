@@ -3,8 +3,11 @@
 <cite>
 **Referenced Files in This Document**
 - [main.cpp](file://src/main.cpp)
+- [app_config.h](file://src/app_config.h)
+- [config_portal.h](file://src/config_portal.h)
+- [server.js](file://server.js)
+- [package.json](file://package.json)
 - [platformio.ini](file://platformio.ini)
-- [pio_fix_intellisense.py](file://scripts/pio_fix_intellisense.py)
 </cite>
 
 ## Table of Contents
@@ -19,284 +22,301 @@
 9. [Conclusion](#conclusion)
 
 ## Introduction
-This project implements an ESP32-based UHF RFID scanning solution with WiFi connectivity and a local LCD display for real-time feedback. The system periodically triggers the EL-UHF-RMT01 RFID reader, parses incoming frames, extracts tag information (EPC, RSSI, PC), and transmits structured data to a remote HTTP server over WiFi. A 16x2 I2C LCD provides status pages including WiFi state, IP address, tag count, last EPC, signal strength, and server response codes. The design targets embedded IoT use cases such as inventory tracking, asset management, and access control systems where reliable tag detection and network reporting are essential.
+The RSV RFID Monitoring System is a real-time UHF RFID tag monitoring solution that combines an ESP32 firmware with a Node.js server. The ESP32 reads EPC tags from the EL-UHF-RMT01 reader, validates frames, filters duplicates, and publishes telemetry over MQTT. The Node.js server hosts an embedded MQTT broker, exposes a web dashboard, and forwards control commands back to the device.
+
+Key capabilities include:
+- Single and multi-inventory scanning modes controlled via MQTT or the web dashboard.
+- Real-time dashboard showing last read tag, RSSI, PC, unique tag list, activity log, and statistics.
+- WiFi configuration portal for initial setup without hardcoding credentials.
+- MQTT-based device control with command sequencing and idempotent behavior.
+
+Target use cases include industrial asset tracking, inventory management, and educational RFID projects where low-cost hardware, real-time visibility, and simple configuration are important.
 
 ## Project Structure
-The repository is a minimal Arduino/PlatformIO project focused on a single main sketch that integrates:
-- WiFi client functionality for HTTP POST
-- UART communication with the EL-UHF-RMT01 RFID reader
-- Frame parsing and CRC validation
-- JSON payload construction and transmission
-- I2C LCD updates for user feedback
-- Periodic heartbeat and scan scheduling
+The repository contains firmware sources under `src/`, a Node.js server entry point, package metadata, and PlatformIO configuration for ESP32 compilation.
 
 ```mermaid
 graph TB
 subgraph "ESP32 Firmware"
-MAIN["main.cpp<br/>System entry point"]
-WIFI["WiFi Client<br/>HTTP POST"]
-RFID["UART Reader<br/>EL-UHF-RMT01"]
-PARSER["Frame Parser<br/>CRC + Payload"]
-LCD["LCD I2C 16x2<br/>Status Pages"]
-TIMER["Timers<br/>Scan / Heartbeat / WiFi Check"]
+A["src/main.cpp"]
+B["src/app_config.h"]
+C["src/config_portal.h"]
 end
-subgraph "External"
-SERVER["Remote HTTP Server<br/>/api/esp32"]
-TAGS["UHF RFID Tags"]
-DISPLAY["User Display"]
+subgraph "Node.js Server"
+D["server.js"]
+E["package.json"]
 end
-MAIN --> WIFI
-MAIN --> RFID
-MAIN --> PARSER
-MAIN --> LCD
-MAIN --> TIMER
-RFID --> PARSER
-PARSER --> WIFI
-WIFI --> SERVER
-TIMER --> RFID
-TIMER --> WIFI
-LCD --> DISPLAY
+subgraph "Build Config"
+F["platformio.ini"]
+end
+A --> B
+A --> C
+D --> E
+A -.->|"MQTT telemetry/status/cmd"| D
 ```
 
 **Diagram sources**
-- [main.cpp:1-894](file://src/main.cpp#L1-L894)
+- [main.cpp:1-250](file://src/main.cpp#L1-L250)
+- [app_config.h:1-57](file://src/app_config.h#L1-L57)
+- [config_portal.h:1-34](file://src/config_portal.h#L1-L34)
+- [server.js:1-60](file://server.js#L1-L60)
+- [package.json:1-15](file://package.json#L1-L15)
+- [platformio.ini:1-15](file://platformio.ini#L1-L15)
 
 **Section sources**
-- [main.cpp:1-894](file://src/main.cpp#L1-L894)
-- [platformio.ini:1-13](file://platformio.ini#L1-L13)
+- [main.cpp:1-250](file://src/main.cpp#L1-L250)
+- [server.js:1-60](file://server.js#L1-L60)
+- [package.json:1-15](file://package.json#L1-L15)
+- [platformio.ini:1-15](file://platformio.ini#L1-L15)
 
 ## Core Components
-- RFID Tag Detection: The firmware sends a single inventory command to the EL-UHF-RMT01 reader via UART and parses responses containing RSSI, PC, and EPC fields. Frames are validated using header markers, parameter length, end byte, and checksum before processing.
-- HTTP Data Transmission: Detected tags are packaged into a JSON payload and sent to a configured server endpoint. The device includes device identity, status, counter, tag fields, and raw frame for diagnostics.
-- LCD Display Feedback: A 16x2 I2C LCD cycles through multiple status pages showing WiFi connection state, IP address, tag count, last EPC, RSSI/PC values, server status, and HTTP response code.
-- WiFi Configuration Capabilities: The device connects to a predefined SSID/password at startup and periodically checks connectivity, attempting reconnection when needed. A configuration portal module exists in the source tree but is currently empty; future enhancements can add captive portal or AP mode for on-device WiFi setup.
-
-Key behaviors include:
-- Non-blocking timers for scan requests, heartbeat, WiFi checks, and LCD updates
-- Robust buffer handling for UART frames with overflow protection
-- Error handling for missing tags, invalid payloads, CRC mismatches, and HTTP failures
-- Heartbeat messages to keep the server aware of device presence
+- ESP32 firmware:
+  - Reads UHF RFID frames from the EL-UHF-RMT01 module over UART.
+  - Validates frame structure, CRC, and EPC length/format.
+  - Filters duplicate EPCs within a time window.
+  - Publishes telemetry and status over MQTT; listens for scan control commands.
+  - Supports single and multi-inventory scanning modes.
+  - Provides a WiFi configuration portal when no valid network is available.
+- Node.js server:
+  - Hosts an embedded MQTT broker on port 1883.
+  - Serves a real-time web dashboard using HTTP and Server-Sent Events.
+  - Accepts scan control commands and publishes them to the device.
+  - Maintains tag index, activity history, and statistics.
+  - Exposes API endpoints for data, control, and reset operations.
 
 **Section sources**
-- [main.cpp:33-88](file://src/main.cpp#L33-L88)
-- [main.cpp:136-268](file://src/main.cpp#L136-L268)
-- [main.cpp:274-353](file://src/main.cpp#L274-L353)
-- [main.cpp:372-555](file://src/main.cpp#L372-L555)
-- [main.cpp:583-673](file://src/main.cpp#L583-L673)
-- [main.cpp:678-727](file://src/main.cpp#L678-L727)
-- [main.cpp:733-799](file://src/main.cpp#L733-L799)
-- [main.cpp:805-894](file://src/main.cpp#L805-L894)
+- [main.cpp:1-250](file://src/main.cpp#L1-L250)
+- [server.js:1-60](file://server.js#L1-L60)
 
 ## Architecture Overview
-The ESP32 coordinates four subsystems:
-- RFID Reader Interface: UART2 communicates with EL-UHF-RMT01 using a proprietary binary protocol with fixed framing and checksum.
-- Network Stack: WiFi STA mode connects to an existing network; HTTPClient posts JSON payloads to a backend API.
-- User Interface: I2C LCD displays rotating status pages updated at a controlled interval.
-- Scheduling: Timers drive periodic scan requests, heartbeat transmissions, WiFi connectivity checks, and LCD refreshes.
+The system uses MQTT as the central communication channel between the ESP32 and the server. The server runs both the broker and the dashboard in one process.
 
 ```mermaid
 sequenceDiagram
-participant MCU as "ESP32 Main Loop"
-participant RFID as "RFID Reader (UART)"
-participant Parser as "Frame Parser"
-participant HTTP as "HTTP Client"
-participant Server as "Remote Server"
-participant LCD as "LCD Display"
-MCU->>RFID : Send Single Inventory Command
-RFID-->>MCU : Raw Bytes (Header + Payload + CRC + End)
-MCU->>Parser : parseRFIDBuffer()
-Parser->>Parser : Validate Header, Length, End Byte, CRC
-Parser-->>MCU : Extract RSSI, PC, EPC
-MCU->>HTTP : POST JSON {device,status,counter,rfid,rssi,pc,raw}
-HTTP->>Server : HTTP POST /api/esp32
-Server-->>HTTP : Response Code
-HTTP-->>MCU : Status Update
-MCU->>LCD : updateLCD() with latest metrics
+participant User as "Web Browser"
+participant Dashboard as "HTTP/SSE Server"
+participant Broker as "Embedded MQTT Broker"
+participant Bridge as "MQTT Bridge Client"
+participant Device as "ESP32 Firmware"
+User->>Dashboard : GET / (dashboard HTML)
+Dashboard-->>User : HTML + SSE stream /api/events
+User->>Dashboard : POST /api/control {mode}
+Dashboard->>Bridge : publish cmd topic
+Bridge->>Broker : forward command
+Broker->>Device : deliver command
+Device->>Broker : publish telemetry/status
+Broker->>Bridge : deliver message
+Bridge->>Dashboard : update snapshot
+Dashboard-->>User : push updated dashboard state
 ```
 
 **Diagram sources**
-- [main.cpp:372-555](file://src/main.cpp#L372-L555)
-- [main.cpp:583-673](file://src/main.cpp#L583-L673)
-- [main.cpp:274-353](file://src/main.cpp#L274-L353)
-- [main.cpp:160-268](file://src/main.cpp#L160-L268)
+- [server.js:1202-1355](file://server.js#L1202-L1355)
+- [server.js:1088-1200](file://server.js#L1088-L1200)
+- [main.cpp:400-420](file://src/main.cpp#L400-L420)
 
 ## Detailed Component Analysis
 
-### RFID Reader Integration (EL-UHF-RMT01)
-- Protocol Framing: Frames begin with a specific header marker, include type/command bytes, parameter length, variable-length payload, checksum, and an end marker.
-- Command: A single inventory command is sent to trigger tag reads.
-- Parsing: The parser locates the header, computes expected length from parameter length, verifies the end marker, validates checksum, and then extracts RSSI (1 byte), PC (2 bytes), and EPC (variable).
-- Error Handling: Short frames, invalid EPC lengths, CRC mismatches, and non-inventory frames are logged and skipped safely.
+### ESP32 Firmware
+The firmware implements:
+- System mode selection between configuration hotspot and normal scanning.
+- Hardware serial connection to the UHF RFID reader with buffer limits and drain logic.
+- Frame parsing and validation including header, type, command, parameter length, RSSI, PC, EPC, tag CRC, and frame checksum.
+- Duplicate EPC filtering with TTL and slot rotation.
+- MQTT client for telemetry, status, and command handling.
+- Scan control states for idle, single pending, and multi-inventory modes.
 
 ```mermaid
 flowchart TD
-Start(["readRFID()"]) --> ReadBytes["Read bytes from UART"]
-ReadBytes --> Buffer["Append to frameBuffer"]
-Buffer --> HasHeader{"frameBuffer[0] == Header?"}
-HasHeader --> |No| DropByte["Drop first byte"] --> Buffer
-HasHeader --> |Yes| CalcLen["Compute expectedLength from parameterLength"]
-CalcLen --> TooLong{"expectedLength > BUFFER_SIZE?"}
-TooLong --> |Yes| Reset["Reset buffer and log"] --> Buffer
-TooLong --> |No| WaitFull{"bufferLength >= expectedLength?"}
-WaitFull --> |No| Return["Return and wait"]
-WaitFull --> |Yes| CheckEnd{"frame[end] == EndMarker?"}
-CheckEnd --> |No| DropByte
-CheckEnd --> |Yes| CRC{"calculatedCRC == receivedCRC?"}
-CRC --> |No| DropByte
-CRC --> |Yes| Process["processFrame() extract RSSI/PC/EPC"]
-Process --> Send["sendRFIDToServer()"]
-Send --> Done(["Done"])
+Start(["Boot"]) --> Probe["Probe RFID Module"]
+Probe --> Mode{"Valid WiFi?"}
+Mode --> |No| Portal["Start Config Portal"]
+Mode --> |Yes| Connect["Connect to WiFi"]
+Connect --> MqttInit["Initialize MQTT Client"]
+MqttInit --> Loop["Main Loop"]
+Loop --> ReadRFID["Read UART Frames"]
+ReadRFID --> Validate["Validate Frame & EPC"]
+Validate --> Filter{"Duplicate?"}
+Filter --> |Yes| Drop["Drop Packet"]
+Filter --> |No| Publish["Publish Telemetry"]
+Publish --> Commands{"Command Received?"}
+Commands --> |Single| DoSingle["Trigger Single Inventory"]
+Commands --> |Multi| DoMulti["Start Multi Inventory"]
+Commands --> |Idle| Stop["Stop Multi Inventory"]
+DoSingle --> WaitAck["Wait Ack or Timeout"]
+DoMulti --> Stream["Stream Notifications"]
+Stop --> Idle["Return to Idle"]
+WaitAck --> Loop
+Stream --> Loop
 ```
 
 **Diagram sources**
-- [main.cpp:583-673](file://src/main.cpp#L583-L673)
-- [main.cpp:372-555](file://src/main.cpp#L372-L555)
+- [main.cpp:25-31](file://src/main.cpp#L25-L31)
+- [main.cpp:56-149](file://src/main.cpp#L56-L149)
+- [main.cpp:240-335](file://src/main.cpp#L240-L335)
+- [main.cpp:490-697](file://src/main.cpp#L490-L697)
+- [main.cpp:194-210](file://src/main.cpp#L194-L210)
 
 **Section sources**
-- [main.cpp:33-88](file://src/main.cpp#L33-L88)
-- [main.cpp:372-555](file://src/main.cpp#L372-L555)
-- [main.cpp:583-673](file://src/main.cpp#L583-L673)
-- [main.cpp:678-727](file://src/main.cpp#L678-L727)
+- [main.cpp:25-31](file://src/main.cpp#L25-L31)
+- [main.cpp:56-149](file://src/main.cpp#L56-L149)
+- [main.cpp:240-335](file://src/main.cpp#L240-L335)
+- [main.cpp:490-697](file://src/main.cpp#L490-L697)
+- [main.cpp:194-210](file://src/main.cpp#L194-L210)
 
-### HTTP Data Transmission
-- Connection Check: Before sending, the firmware ensures WiFi is connected; otherwise it sets a “WIFI OFFLINE” status and returns.
-- Payload Construction: JSON includes device identifier, online status, running counter, tag fields (rfid, rssi, pc), and raw frame for diagnostics.
-- Server Communication: Uses HTTPClient to POST JSON to a configured URL with a timeout. Response codes are recorded and reflected in LCD status pages.
-- Heartbeat: Periodically sends an empty-tag heartbeat to maintain server awareness.
+### WiFi Configuration Portal
+The firmware supports a configuration portal that creates an access point and allows saving SSID, password, and MQTT settings into persistent storage.
+
+```mermaid
+classDiagram
+class AppConfig {
++String ssid
++String wifiPassword
++String mqttHost
++uint16_t mqttPort
++String mqttUser
++String mqttPassword
++String topicBase
++isValid() bool
+}
+class ConfigStore {
++load(config) bool
++save(config) bool
++clear() void
+}
+class ConfigPortal {
++startConfigPortal(config, onSaved) void
++loopConfigPortal() void
++stopConfigPortal() void
++isConfigPortalActive() bool
+}
+AppConfig <.. ConfigStore : "persisted"
+ConfigPortal --> AppConfig : "reads/writes"
+```
+
+**Diagram sources**
+- [app_config.h:26-57](file://src/app_config.h#L26-L57)
+- [config_portal.h:12-34](file://src/config_portal.h#L12-L34)
+
+**Section sources**
+- [app_config.h:26-57](file://src/app_config.h#L26-L57)
+- [config_portal.h:12-34](file://src/config_portal.h#L12-L34)
+
+### Node.js Server
+The server provides:
+- Embedded MQTT broker listening on port 1883.
+- HTTP server serving the dashboard and APIs.
+- Server-Sent Events for real-time updates.
+- Command publishing to devices with sequence numbers and retained messages.
+- Tag deduplication, activity history, and statistics.
 
 ```mermaid
 sequenceDiagram
-participant Parser as "processFrame()"
-participant Sender as "sendRFIDToServer()"
-participant Net as "WiFi/HTTPClient"
-participant Srv as "Server"
-Parser->>Sender : epc, rssi, pc, raw
-Sender->>Net : check WiFi.status()
-alt Connected
-Net->>Srv : POST JSON {device,status,counter,rfid,rssi,pc,raw}
-Srv-->>Net : HTTP Code
-Net-->>Sender : Code + Response
-Sender->>Sender : Update serverStatus, lastHTTPCode
-else Offline
-Sender->>Sender : Set serverStatus = "WIFI OFFLINE"
-end
+participant Browser as "Browser"
+participant HTTP as "HTTP Server"
+participant SSE as "SSE Stream"
+participant State as "In-Memory State"
+participant Bridge as "MQTT Bridge"
+participant Broker as "MQTT Broker"
+participant Device as "ESP32"
+Browser->>HTTP : GET /
+HTTP-->>Browser : Dashboard HTML
+Browser->>HTTP : GET /api/events
+HTTP->>SSE : Open stream
+SSE-->>Browser : Initial snapshot
+Browser->>HTTP : POST /api/control {mode}
+HTTP->>State : Update scanMode/singlePending/seq
+HTTP->>Bridge : publish cmd topic
+Bridge->>Broker : forward command
+Broker->>Device : deliver command
+Device->>Broker : publish telemetry/status
+Broker->>Bridge : deliver message
+Bridge->>State : handleEsp32Payload()
+State->>SSE : broadcastSnapshot()
+SSE-->>Browser : Push updated state
 ```
 
 **Diagram sources**
-- [main.cpp:274-353](file://src/main.cpp#L274-L353)
-- [main.cpp:359-366](file://src/main.cpp#L359-L366)
+- [server.js:1202-1355](file://server.js#L1202-L1355)
+- [server.js:1088-1200](file://server.js#L1088-L1200)
+- [server.js:738-924](file://server.js#L738-L924)
+- [server.js:930-997](file://server.js#L930-L997)
 
 **Section sources**
-- [main.cpp:274-353](file://src/main.cpp#L274-L353)
-- [main.cpp:359-366](file://src/main.cpp#L359-L366)
-
-### LCD Display Feedback
-- Initialization: Configures I2C pins, initializes the LCD, shows boot message, and clears screen.
-- Page Cycling: Displays multiple pages including WiFi status, IP address, RFID readiness and tag count, last EPC, RSSI/PC, server status, and HTTP response code.
-- Refresh Control: Updates only after a defined interval to avoid excessive writes.
-
-```mermaid
-flowchart TD
-Init(["initLCD()"]) --> ShowBoot["Show 'Initializing...'"]
-ShowBoot --> Clear["Clear and start loop"]
-Clear --> Update["updateLCD() every interval"]
-Update --> Page0["Page 0: System Title + WiFi Status"]
-Update --> Page1["Page 1: IP Address"]
-Update --> Page2["Page 2: RFID Ready + Tag Count"]
-Update --> Page3["Page 3: Last EPC"]
-Update --> Page4["Page 4: RSSI + PC"]
-Update --> Page5["Page 5: Server Status"]
-Update --> Page6["Page 6: HTTP Response Code"]
-Page6 --> Cycle["Cycle back to Page 0"]
-```
-
-**Diagram sources**
-- [main.cpp:136-154](file://src/main.cpp#L136-L154)
-- [main.cpp:160-268](file://src/main.cpp#L160-L268)
-
-**Section sources**
-- [main.cpp:136-154](file://src/main.cpp#L136-L154)
-- [main.cpp:160-268](file://src/main.cpp#L160-L268)
-
-### WiFi Connectivity and Configuration
-- Startup Connection: Connects to a predefined SSID/password with a timeout and logs the assigned IP.
-- Reconnect Logic: Periodically checks WiFi status and attempts reconnection if disconnected.
-- Configuration Portal: A placeholder module exists in the source tree; currently empty. Future work can implement a captive portal or AP mode for on-device WiFi configuration without hardcoding credentials.
-
-```mermaid
-flowchart TD
-Start(["setup()"]) --> Connect["connectWiFi()"]
-Connect --> TryConnect{"Connected within timeout?"}
-TryConnect --> |Yes| LogIP["Log IP and continue"]
-TryConnect --> |No| Warn["Warn about failed connection"]
-Warn --> Loop["loop(): checkWiFi() periodically"]
-LogIP --> Loop
-Loop --> Reconnect{"WiFi disconnected?"}
-Reconnect --> |Yes| TryConnect
-Reconnect --> |No| Idle["Continue operations"]
-```
-
-**Diagram sources**
-- [main.cpp:733-799](file://src/main.cpp#L733-L799)
-- [main.cpp:805-894](file://src/main.cpp#L805-L894)
-
-**Section sources**
-- [main.cpp:733-799](file://src/main.cpp#L733-L799)
-- [main.cpp:805-894](file://src/main.cpp#L805-L894)
-
-### Build and Toolchain
-- PlatformIO Environment: Targets esp32dev board with Arduino framework, serial monitor speed, upload speed, and dependency on LiquidCrystal_I2C library.
-- IntelliSense Fix Script: A post-processing script cleans compile_commands.json and prunes missing include paths for better IDE support.
-
-**Section sources**
-- [platformio.ini:1-13](file://platformio.ini#L1-L13)
-- [pio_fix_intellisense.py:1-67](file://scripts/pio_fix_intellisense.py#L1-L67)
+- [server.js:1202-1355](file://server.js#L1202-L1355)
+- [server.js:1088-1200](file://server.js#L1088-L1200)
+- [server.js:738-924](file://server.js#L738-L924)
+- [server.js:930-997](file://server.js#L930-L997)
 
 ## Dependency Analysis
-The firmware depends on:
-- Arduino core and ESP32 WiFi stack
-- HTTPClient for REST communication
-- Wire and LiquidCrystal_I2C for I2C LCD
-- HardwareSerial for UART communication with the RFID reader
+- ESP32 firmware depends on:
+  - Arduino core and ESP32 WiFi.
+  - PubSubClient for MQTT.
+  - LiquidCrystal_I2C for LCD display.
+  - ArduinoJson for payload formatting.
+  - Internal modules app_config and config_portal.
+- Node.js server depends on:
+  - Aedes for embedded MQTT broker.
+  - mqtt client library for bridge communication.
+  - Standard Node.js http and net modules.
 
 ```mermaid
 graph LR
-MAIN["main.cpp"] --> WIFILIB["WiFi.h"]
-MAIN --> HTTPLIB["HTTPClient.h"]
-MAIN --> WIRE["Wire.h"]
-MAIN --> LCDLIB["LiquidCrystal_I2C.h"]
-MAIN --> HARDWARE["HardwareSerial (UART2)"]
-MAIN --> PLATFORM["platformio.ini"]
+FW["ESP32 Firmware<br/>main.cpp"] --> LibA["PubSubClient"]
+FW --> LibB["ArduinoJson"]
+FW --> LibC["LiquidCrystal_I2C"]
+FW --> ModA["app_config.h"]
+FW --> ModB["config_portal.h"]
+SVR["Node.js Server<br/>server.js"] --> NPM1["aedes"]
+SVR --> NPM2["mqtt"]
+SVR --> STD["http/net"]
 ```
 
 **Diagram sources**
-- [main.cpp:1-8](file://src/main.cpp#L1-L8)
-- [platformio.ini:1-13](file://platformio.ini#L1-L13)
+- [platformio.ini:7-10](file://platformio.ini#L7-L10)
+- [package.json:10-13](file://package.json#L10-L13)
+- [main.cpp:1-12](file://src/main.cpp#L1-L12)
+- [server.js:1-7](file://server.js#L1-L7)
 
 **Section sources**
-- [main.cpp:1-8](file://src/main.cpp#L1-L8)
-- [platformio.ini:1-13](file://platformio.ini#L1-L13)
+- [platformio.ini:7-10](file://platformio.ini#L7-L10)
+- [package.json:10-13](file://package.json#L10-L13)
+- [main.cpp:1-12](file://src/main.cpp#L1-L12)
+- [server.js:1-7](file://server.js#L1-L7)
 
 ## Performance Considerations
-- Scan Interval: The single inventory command is triggered at a fixed interval to balance throughput and power usage. Adjust this value based on environment density and required latency.
-- Buffer Management: The UART frame buffer has a maximum size; overflow resets the buffer to prevent corruption. Ensure the buffer size accommodates the largest expected frame.
-- LCD Refresh Rate: The LCD is updated at a controlled interval to reduce flicker and CPU overhead.
-- HTTP Timeout: The HTTP client uses a timeout to avoid blocking indefinitely during network issues. Tune this based on server responsiveness.
-- Heartbeat Frequency: Heartbeats inform the server of device presence; adjust frequency to match operational requirements and network load.
+- ESP32 side:
+  - UART RX buffer size and drain limit prevent frame loss during heavy MQTT/LCD workloads.
+  - Duplicate EPC filter reduces redundant telemetry while preserving new tag detection after TTL expiry.
+  - Debug frame dumping is rate-limited to avoid blocking the main loop.
+- Server side:
+  - In-memory tag index and activity list are bounded by maximum tracked tags and activities.
+  - Server-side dedupe window prevents repeated processing of the same EPC within a short interval.
+  - SSE ping keeps long-lived connections alive across proxies.
+
+[No sources needed since this section provides general guidance]
 
 ## Troubleshooting Guide
-Common issues and resolutions:
-- No Tags Detected: Verify the reader is ready and the single inventory command is being sent. Check serial output for “no tag detected” messages and ensure proper wiring on UART2.
-- Invalid Frame or CRC Mismatch: Indicates corrupted data or timing issues. Inspect serial logs for CRC errors and verify cable integrity and baud rate settings.
-- WiFi Not Connected: Confirm SSID/password and router availability. The device will attempt reconnection; check logs for reconnection attempts and IP assignment.
-- HTTP Errors: If the server returns non-2xx codes, review server logs and endpoint configuration. The LCD will show the last HTTP response code for quick diagnosis.
-- LCD Blank or Unresponsive: Ensure I2C pins are correctly defined and the LCD address matches the hardware. Reinitialize the LCD and verify backlight.
+Common issues and checks:
+- No dashboard data:
+  - Verify MQTT broker is running and ESP32 connects to the correct broker address and port.
+  - Confirm telemetry and status topics match the expected base prefix and device ID.
+- Commands not applied:
+  - Ensure the device has connected at least once so the server knows the device ID.
+  - Check command sequence and retained messages; the server increments sequence per command.
+- Duplicate readings:
+  - Adjust server-side dedupe window if too many legitimate reads are filtered.
+  - On ESP32, verify EPC validation and duplicate TTL settings.
+- WiFi configuration:
+  - If the device cannot connect to WiFi, hold the BOOT button to enter configuration portal and save credentials.
 
 **Section sources**
-- [main.cpp:372-555](file://src/main.cpp#L372-L555)
-- [main.cpp:583-673](file://src/main.cpp#L583-L673)
-- [main.cpp:733-799](file://src/main.cpp#L733-L799)
-- [main.cpp:136-268](file://src/main.cpp#L136-L268)
+- [server.js:1088-1200](file://server.js#L1088-L1200)
+- [server.js:1231-1307](file://server.js#L1231-L1307)
+- [main.cpp:240-335](file://src/main.cpp#L240-L335)
+- [main.cpp:150-180](file://src/main.cpp#L150-L180)
 
 ## Conclusion
-This ESP32-based UHF RFID system provides a compact, reliable solution for tag detection, data transmission, and user feedback suitable for inventory tracking, asset management, and access control applications. The architecture cleanly separates concerns across RFID parsing, networking, UI, and scheduling, enabling straightforward maintenance and extension. Future enhancements may include a web configuration portal for dynamic WiFi setup, improved error recovery, and configurable scan intervals tailored to deployment environments.
+The RSV RFID Monitoring System integrates ESP32 firmware and a Node.js server to provide real-time UHF RFID tag monitoring through MQTT. It supports flexible scanning modes, a live dashboard, and easy WiFi configuration. The architecture separates concerns cleanly: the ESP32 handles hardware I/O and protocol validation, while the server manages messaging, persistence of runtime state, and user interaction. This design suits industrial asset tracking, inventory workflows, and educational projects requiring reliable, observable RFID data.
+
+[No sources needed since this section summarizes without analyzing specific files]

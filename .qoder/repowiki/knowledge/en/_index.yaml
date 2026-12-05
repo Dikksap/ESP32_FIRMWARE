@@ -3,12 +3,28 @@ schema_version: 1
 locale: en-US
 branch: master
 nodes_managed: true
-exported_at: "2026-12-05T08:59:46Z"
+exported_at: "2026-12-05T09:19:21Z"
 modules:
     "":
-        dir_name: RSV RFID Monitor — ESP32 + Node.js Dashboard
-        title: RSV RFID Monitor — ESP32 + Node.js Dashboard
-        scope: []
+        dir_name: RSV RFID System — ESP32 Firmware + Node.js Dashboard
+        title: RSV RFID System — ESP32 Firmware + Node.js Dashboard
+        scope:
+            - .gitignore
+            - platformio.ini
+            - package.json
+            - package-lock.json
+            - compile_commands.json
+            - server.js
+        source_files: []
+        children:
+            - firmware
+        depends_on: []
+        related_to: []
+    firmware:
+        dir_name: ESP32 RFID Firmware — WiFi_MQTT Config Portal & Tag Scanner
+        title: ESP32 RFID Firmware — WiFi/MQTT Config Portal & Tag Scanner
+        scope:
+            - src/
         source_files: []
         children: []
         depends_on: []

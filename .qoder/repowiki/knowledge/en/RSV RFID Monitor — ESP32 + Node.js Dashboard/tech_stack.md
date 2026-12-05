@@ -1,1 +1,0 @@
-ESP32 Arduino framework with PubSubClient, ArduinoJson, LiquidCrystal_I2C (PlatformIO); Node.js with Aedes embedded MQTT broker and mqtt client for the dashboard.

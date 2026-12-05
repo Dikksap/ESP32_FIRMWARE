@@ -1,0 +1,1 @@
+Boot sequence: hold BOOT button ≥ 3 s (GPIO0) or clear NVS to force `MODE_CONFIG`; otherwise load stored credentials and enter `MODE_SCAN`. The AP is always `RSV-RFID-SETUP` / `rsvrfid2024` at `192.168.4.1`; open it in a browser to configure WiFi + MQTT broker, then the device reconnects as a station and starts scanning.

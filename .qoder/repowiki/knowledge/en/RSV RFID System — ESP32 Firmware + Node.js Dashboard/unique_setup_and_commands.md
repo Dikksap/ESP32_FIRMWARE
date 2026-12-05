@@ -1,0 +1,1 @@
+Firmware build/flash via `pio run -t compiledb` (feeds `compile_commands.json` for VS Code IntelliSense); dashboard server starts with `npm start` → `node server.js`, exposing HTTP on `PORT` (default 3000) and the embedded MQTT broker on `MQTT_PORT` (default 1883).

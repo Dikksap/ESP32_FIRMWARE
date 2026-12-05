@@ -5,82 +5,52 @@ category: error_handling
 scope:
     - '**'
 source_files:
-    - src/main.cpp
+    - src/app_config.cpp
     - src/config_portal.cpp
     - server.js
 ---
 
 ## Overview
 
-The repository is split into two independent error-handling domains: an ESP32 firmware (C++) that talks to an UHF RFID reader over a serial protocol, and a Node.js dashboard (`server.js`) that embeds an MQTT broker and serves a live HTML UI. There is no shared error type or framework; each side uses idiomatic patterns for its language.
+The repository is a small embedded + web project with two very different error-handling styles, one per side:
 
-## ESP32 Firmware (`src/main.cpp`, `src/config_portal.cpp`)
+- **ESP32 firmware (C++)** — no exceptions, no custom error types. Failures are reported by returning `bool` / `int` status codes from functions and logging human-readable messages to the serial console via `Serial.println` / `Serial.printf`. There is no `try/catch`, no `throw`, no `panic/recover`, and no centralized error type.
+- **Node.js dashboard (`server.js`)** — uses JavaScript's built-in `Error` objects with `try/catch` blocks around async operations (fetch, JSON parsing, SSE handling) and logs failures through `console.error`. There is no middleware layer, no custom error class hierarchy, and no HTTP error response wrapper.
 
-### Protocol-level sentinel errors
+## Key Files
 
-RFID command and parameter errors are represented as `uint8_t` constants rather than C++ exceptions:
+- `src/app_config.cpp` — NVS configuration store; every failure path returns `false` after printing a `[CONFIG] Gagal ...` message.
+- `src/config_portal.cpp` — WiFi/MQTT portal; errors are logged via `Serial.printf` / `Serial.println` with `[PORTAL]` tags; network state is tracked by booleans rather than thrown.
+- `server.js` — single-file Express-style server that embeds an MQTT broker and serves the dashboard HTML/JS. Error handling lives inline inside request handlers and client-side `<script>` blocks.
 
-- `RFID_CMD_ERROR = 0xFF` — response-type error frame from the reader.
-- `RFID_ERROR_NO_TAG = 0x15` — parameter error meaning "no tag detected / CRC wrong".
+## C++ Firmware Conventions
 
-These are consumed in `processFrame()` where the code branches on `type == RFID_TYPE_RESPONSE && command == RFID_CMD_ERROR`. When `errorCode == RFID_ERROR_NO_TAG`, it logs `[RFID] Tidak ada tag terdeteksi (0x15)` and calls `finishSingleScan()` if a single scan was pending; any other error code is logged via `Serial.printf("[RFID] Error reader: 0x%02X\n", errorCode)`. This is the primary way the firmware distinguishes expected "no tag" conditions from genuine hardware errors.
+1. **Return-code style.** Functions such as `ConfigStore::save`, `ConfigStore::load`, and `ConfigStore::clear` return `bool` to signal success/failure. Callers check the return value and branch accordingly (e.g., `if (!preferences.begin(...)) { Serial.println(...); return false; }`).
+2. **Serial logging for diagnostics.** Errors are not propagated up the call stack beyond the immediate caller; they are printed to the serial port with a consistent `[CONFIG]` or `[PORTAL]` prefix so a developer can read them on the serial monitor. Example: `[CONFIG] Gagal membuka NVS untuk menyimpan`, `[CONFIG] Gagal menyimpan konfigurasi MQTT`, `[CONFIG] Gagal membuka NVS`.
+3. **No exception machinery.** The codebase does not use `throw`, `catch`, or any custom exception class. This is appropriate for ESP-IDF/Arduino on ESP32 where exceptions are generally disabled.
+4. **Validation returns booleans.** `isValid()` on `AppConfig` and `isValidTopicBase()` return `bool`; callers short-circuit on `false` instead of raising.
+5. **NVS helpers return `size_t` / `bool`.** `preferences.putString` / `putUShort` return written byte counts; `save()` checks `written == 0` to detect a write failure.
 
-### JSON parsing errors
+## Node.js Conventions
 
-MQTT command payloads are parsed with ArduinoJson's `deserializeJson()`, which returns a `DeserializationError`. The handler checks `if (error)` and logs `[CMD] JSON error: %s` with `error.c_str()`, then returns without applying the command. No exception is thrown; the error is swallowed after logging.
+1. **Inline `try/catch` around async I/O.** Each asynchronous operation that can fail is wrapped individually:
+   - `updateDashboard()` wraps `fetch("/api/data")` and throws `new Error("Gagal mengambil data")` when `response.ok` is false, caught by `catch (error)` which calls `console.error("Dashboard error:", error)`.
+   - `renderDashboard(data)` is wrapped in `try/catch` so a malformed snapshot never crashes the page; it logs `"Dashboard render error:"`.
+   - `connectEvents()` SSE handler parses each event with `JSON.parse(event.data)` inside `try/catch`, logging `"SSE parse error:"`.
+   - Command/reset handlers similarly wrap their `try/catch` and log `"Command error:"` / `"Reset error:"`.
+2. **EventSource `onerror` fallback.** When the SSE stream breaks, `source.onerror` triggers a synchronous `updateDashboard()` poll to keep the UI fresh.
+3. **HTTP request error listener.** `req.on("error", ...)` reads `error.message` and prints `[HTTP] Gagal membaca body:`.
+4. **No custom error classes or middleware.** All errors are plain `Error` instances; there is no global error handler, no `express-async-errors`-style wrapper, and no structured error envelope returned over HTTP.
+5. **Errors are logged, not surfaced to clients.** The only place an error reaches the browser is the explicit `throw new Error("Gagal mengambil data")` inside the client-side script, which is caught locally and logged to the browser console rather than rendered into the page.
 
-### Frame validation verdicts
+## Architecture & Design Decisions
 
-Frames go through `validateInventoryFrame()` returning a `FrameVerdict` enum value. Invalid frames increment `frameRejectedTotal` and log `[RFID] Frame ditolak: <verdictName(verdict)> (total N)`. Valid frames proceed to telemetry publishing. Rejected frames are not propagated upward — they are counted and discarded.
+- **Fail-fast, log-and-return.** Both sides prefer to fail fast at the point of failure, print/log a diagnostic line, and return a status value. There is no attempt to build a unified error propagation chain across the MQTT boundary between firmware and dashboard.
+- **Side-specific tooling.** C++ relies on the serial console (the only reliable debug channel on an unconnected ESP32), while JS relies on `console.error` in the Node process and the browser console.
+- **No cross-process error semantics.** Because the firmware and dashboard communicate over MQTT topics (`rsv/rfid`), errors do not cross the process boundary as typed values — the dashboard observes device state fields (e.g., `data.online`, `data.brokerConnected`) rather than receiving error payloads.
 
-### Telemetry publish failures
+## Constraints Observed
 
-`publishTelemetry()` returns `bool`. Callers check the return value and set `serverStatus = "PAYLOAD ERROR"` when publishing fails, so the failure surfaces in the dashboard snapshot rather than crashing the loop.
-
-### Config portal errors
-
-In `config_portal.cpp`, WiFi connection failures are reported by building a `String& errorMessage` (e.g. `"Gagal terhubung ke WiFi <ssid>. Periksa SSID dan password."`). The JS embedded in the portal uses `.catch(function(){...})` to show `Gagal memindai WiFi` and `Gagal menguji koneksi` on the client side.
-
-### Notable absences
-
-- No `try`/`catch` blocks anywhere in the C++ code.
-- No custom exception classes or error-code enums beyond the RFID byte constants.
-- No `panic`/`recover` equivalent; fatal conditions are handled by logging and continuing the main loop.
-
-## Node.js Dashboard (`server.js`)
-
-### try/catch + `console.error` pattern
-
-Every asynchronous boundary wraps its body in `try { ... } catch (error) { console.error("..."); }`. Examples:
-
-- `updateDashboard()` catches fetch/render failures with `console.error("Dashboard error:", error)`.
-- `renderDashboard()` catches DOM manipulation failures with `console.error("Dashboard render error:", error)`.
-- SSE `onmessage` handler catches `JSON.parse` failures with `console.error("SSE parse error:", error)`.
-- Command and reset handlers log `Command error` / `Reset error`.
-- HTTP request body reading logs `[HTTP] Gagal membaca body:`.
-- JSON parsing in MQTT message handling logs `[MQTT] Payload JSON tidak valid:`.
-- Broker connection errors log `[MQTT] Broker error:`.
-
-Errors are never re-thrown to crash the process; they are logged and execution continues. This keeps the dashboard alive even when individual messages or renders fail.
-
-### EventSource error handling
-
-`source.onerror` is registered to fall back to polling via `updateDashboard()`, ensuring the UI stays fresh even if the SSE stream drops.
-
-### Response.ok guard
-
-`updateDashboard()` throws `new Error("Gagal mengambil data")` when `response.ok` is false, which is then caught and logged. This converts non-OK HTTP responses into a typed error object before logging.
-
-### Notable absences
-
-- No centralized error middleware or error class hierarchy.
-- No `process.on('uncaughtException')` handler.
-- No structured error objects with codes; errors are plain `Error` instances.
-
-## Conventions Observed
-
-1. **Firmware uses sentinel bytes, not exceptions.** RFID errors flow as `uint8_t` constants (`0xFF`, `0x15`) matched in `processFrame()`.
-2. **Parsing errors are logged and ignored.** Both ArduinoJson `DeserializationError` and malformed MQTT payloads result in a `Serial.printf`/`console.error` line followed by early return.
-3. **Failures degrade gracefully.** `publishTelemetry()` failures set `serverStatus = "PAYLOAD ERROR"`; SSE dropouts fall back to polling; invalid frames are counted but do not abort processing.
-4. **Node.js wraps every async boundary in try/catch** and logs via `console.error` with a descriptive prefix (`Dashboard error:`, `SSE parse error:`, `[MQTT] ...`, `[HTTP] ...`).
-5. **No global error propagation.** Errors stay local to the function that encountered them; there is no middleware layer or error channel between components.
+- C++ code does not use exceptions or custom error types; all failures are communicated via return values and serial output.
+- `server.js` does not define a shared error module or middleware; error handling is duplicated inline per handler.
+- Client-side errors in `server.js` are caught locally and logged to the browser console; they are not mapped to HTTP status codes or user-facing messages beyond the `"Gagal mengambil data"` string.

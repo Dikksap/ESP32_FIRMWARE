@@ -1,0 +1,1 @@
+ESP32 firmware that boots into a captive WiFi/MQTT setup portal, then scans EL-UHF-RMT01 RFID tags via UART and publishes telemetry over MQTT.

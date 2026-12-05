@@ -1,0 +1,6 @@
+- User-visible strings and HTML fragments are wrapped in `F(...)` so they live in flash rather than RAM.
+- Configuration and form values are validated through dedicated `isValid*` helpers (`isValidTopicBase`, `isValidHost`, `AppConfig::isValid`) before being persisted or used.
+- Error/decision outcomes are modeled as `enum` types (e.g. `FrameVerdict`, `SystemMode`, `ServerScanMode`) with parallel `verdictName`/`frameTypeName` labelers instead of raw integers.
+- Non-blocking timing is driven by `millis()` comparisons against `const unsigned long` interval constants rather than `delay()` calls in the hot path.
+- Runtime state shared across files is held as file-scope globals in `main.cpp` and passed down via function parameters or pointers (e.g. `AppConfig&`, `PortalCallback`).
+- NVS keys are declared as `const char*` constants grouped near their usage site inside an anonymous namespace.

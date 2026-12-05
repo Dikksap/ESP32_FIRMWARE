@@ -1,0 +1,1 @@
+PlatformIO + Arduino framework for the ESP32 firmware; Node.js with `aedes` (embedded MQTT broker) and `mqtt` client for the dashboard server.

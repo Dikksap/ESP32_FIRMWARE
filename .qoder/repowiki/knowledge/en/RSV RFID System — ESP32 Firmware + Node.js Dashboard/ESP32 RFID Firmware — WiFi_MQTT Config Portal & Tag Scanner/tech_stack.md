@@ -1,0 +1,1 @@
+Arduino core for ESP32; PubSubClient for MQTT; ESP32 `WebServer` + `DNSServer` for the captive portal; ESP-IDF `Preferences` (NVS) for persistent config; LiquidCrystal_I2C for the 16x2 display; ArduinoJson used for JSON payloads.

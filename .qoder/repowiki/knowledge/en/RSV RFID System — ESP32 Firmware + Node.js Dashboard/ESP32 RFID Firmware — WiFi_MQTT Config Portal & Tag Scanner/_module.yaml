@@ -1,0 +1,8 @@
+schema_version: 1
+module_path: firmware
+title: ESP32 RFID Firmware — WiFi/MQTT Config Portal & Tag Scanner
+scope:
+    - src/
+source_files: []
+depends_on: []
+related_to: []

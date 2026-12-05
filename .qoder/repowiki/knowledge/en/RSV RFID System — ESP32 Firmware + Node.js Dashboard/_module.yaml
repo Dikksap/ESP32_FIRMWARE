@@ -1,0 +1,13 @@
+schema_version: 1
+module_path: ""
+title: RSV RFID System — ESP32 Firmware + Node.js Dashboard
+scope:
+    - .gitignore
+    - platformio.ini
+    - package.json
+    - package-lock.json
+    - compile_commands.json
+    - server.js
+source_files: []
+depends_on: []
+related_to: []

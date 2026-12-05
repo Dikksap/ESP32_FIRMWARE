@@ -1,0 +1,2 @@
+- Cross-device messaging uses the `rsv/rfid` MQTT topic base with event fields (`tag`, `heartbeat`, `single_done`) rather than separate topics.
+- Dashboard state is exposed as a single JSON snapshot pushed via Server-Sent Events from `/api/events` and polled from `/api/data`.

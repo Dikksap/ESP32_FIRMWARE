@@ -1,0 +1,1 @@
+Top-level project wiring an ESP32 UHF RFID firmware and a Node.js dashboard that embeds an MQTT broker, with both sides communicating over the rsv/rfid MQTT topic namespace.
