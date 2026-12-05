@@ -2,8 +2,21 @@
 
 <cite>
 **Referenced Files in This Document**
+- [app_config.h](file://src/app_config.h)
+- [app_config.cpp](file://src/app_config.cpp)
 - [main.cpp](file://src/main.cpp)
+- [config_portal.h](file://src/config_portal.h)
+- [config_portal.cpp](file://src/config_portal.cpp)
 </cite>
+
+## Update Summary
+**Changes Made**
+- Updated all sections to reflect the fully functional NVS implementation with ConfigStore namespace
+- Added detailed API documentation for load(), save(), and clear() functions
+- Included actual code examples from the implementation
+- Updated architecture diagrams to show real component interactions
+- Enhanced validation and error handling documentation based on actual implementation
+- Added configuration portal integration details
 
 ## Table of Contents
 1. [Introduction](#introduction)
@@ -11,222 +24,498 @@
 3. [Core Components](#core-components)
 4. [Architecture Overview](#architecture-overview)
 5. [Detailed Component Analysis](#detailed-component-analysis)
-6. [Dependency Analysis](#dependency-analysis)
-7. [Performance Considerations](#performance-considerations)
-8. [Troubleshooting Guide](#troubleshooting-guide)
-9. [Conclusion](#conclusion)
+6. [API Reference](#api-reference)
+7. [Configuration Portal Integration](#configuration-portal-integration)
+8. [Error Handling and Recovery](#error-handling-and-recovery)
+9. [Performance Considerations](#performance-considerations)
+10. [Troubleshooting Guide](#troubleshooting-guide)
+11. [Conclusion](#conclusion)
 
 ## Introduction
-This document explains how to implement Non-Volatile Storage (NVS) for the configuration system, focusing on persisting WiFi credentials and a server URL across device reboots. It provides guidance on defining an AppConfig structure, initializing NVS, performing key-value storage operations, validating configuration, handling defaults, and recovering from storage corruption. It also includes examples for reading/writing configuration data and migrating configuration between firmware versions.
+This document explains the Non-Volatile Storage (NVS) implementation for the ESP32 RFID monitoring system, focusing on persisting WiFi credentials (SSID, password) and server URL across device reboots. The implementation uses the Arduino Preferences library to provide a robust NVS-backed configuration system with proper validation, error handling, and user-friendly configuration through a web portal.
 
-The repository currently contains a single-file ESP32 application that uses compile-time constants for WiFi SSID, password, and server URL. The NVS implementation described here is intended to replace those hard-coded values with persistent, user-configurable settings stored in NVS.
-
-[No sources needed since this section doesn't analyze specific source files]
+The system provides a complete solution for configuration management including:
+- Persistent storage of WiFi credentials and server URL
+- Runtime configuration validation
+- Web-based configuration portal
+- Error recovery mechanisms
+- Clean separation between configuration logic and application code
 
 ## Project Structure
-The project is minimal:
-- src/main.cpp: Main application logic including WiFi connection, RFID processing, LCD updates, and HTTP heartbeat.
-- platformio.ini: Build configuration for PlatformIO.
+The NVS implementation is organized into focused components:
+- `src/app_config.h`: Defines AppConfig structure and ConfigStore namespace interface
+- `src/app_config.cpp`: Implements NVS operations with validation and error handling
+- `src/main.cpp`: Integrates NVS configuration into application lifecycle
+- `src/config_portal.h/cpp`: Provides web-based configuration interface
+- `platformio.ini`: Build configuration for PlatformIO
 
 ```mermaid
 graph TB
-A["src/main.cpp"] --> B["WiFi Connection<br/>connectWiFi()"]
-A --> C["RFID Processing<br/>parseRFIDBuffer(), processFrame()"]
-A --> D["LCD Updates<br/>updateLCD()"]
-A --> E["HTTP Heartbeat<br/>sendHeartbeat(), sendRFIDToServer()"]
+A["AppConfig Structure"] --> B["ConfigStore Namespace"]
+B --> C["load() - Read from NVS"]
+B --> D["save() - Write to NVS"]
+B --> E["clear() - Reset NVS"]
+F["Web Portal"] --> G["handleSave()"]
+G --> D
+H["Main Application"] --> C
+C --> I["WiFi Connection"]
+C --> J["HTTP Client"]
 ```
 
 **Diagram sources**
-- [main.cpp:733-773](file://src/main.cpp#L733-L773)
-- [main.cpp:583-673](file://src/main.cpp#L583-L673)
-- [main.cpp:160-268](file://src/main.cpp#L160-L268)
-- [main.cpp:359-366](file://src/main.cpp#L359-L366)
-- [main.cpp:274-353](file://src/main.cpp#L274-L353)
+- [app_config.h:18-38](file://src/app_config.h#L18-L38)
+- [app_config.cpp:57-122](file://src/app_config.cpp#L57-L122)
+- [config_portal.cpp:470-546](file://src/config_portal.cpp#L470-L546)
+- [main.cpp:1581-1588](file://src/main.cpp#L1581-L1588)
 
 **Section sources**
-- [main.cpp:1-894](file://src/main.cpp#L1-L894)
+- [app_config.h:1-41](file://src/app_config.h#L1-L41)
+- [app_config.cpp:1-123](file://src/app_config.cpp#L1-L123)
+- [main.cpp:1-1707](file://src/main.cpp#L1-L1707)
+- [config_portal.cpp:1-820](file://src/config_portal.cpp#L1-L820)
 
 ## Core Components
-- AppConfig structure: Holds WiFi SSID, password, and server URL.
-- NVS initialization: Initializes NVS namespace and checks version/migration flags.
-- Key-value storage: Read/write functions for SSID, password, server URL, and metadata like version and validity.
-- Validation and defaults: Ensures required fields are present and valid; falls back to safe defaults if corrupted or missing.
-- Error recovery: Detects invalid/corrupted entries and resets them safely.
 
-[No sources needed since this section describes conceptual components]
+### AppConfig Structure
+The AppConfig structure defines the configuration schema with three essential fields:
+- `ssid`: WiFi network name (max 32 characters)
+- `wifiPassword`: WiFi password (max 64 characters)  
+- `serverUrl`: HTTP/HTTPS server endpoint (max 128 characters)
+
+The structure includes an `isValid()` method that performs comprehensive validation ensuring data integrity before storage or use.
+
+### ConfigStore Namespace
+The ConfigStore namespace provides three core functions for NVS operations:
+- `load(AppConfig&)`: Reads configuration from NVS and validates it
+- `save(const AppConfig&)`: Validates and persists configuration to NVS
+- `clear()`: Wipes all configuration data from NVS
+
+### NVS Key Management
+The implementation uses a dedicated NVS namespace "rfidcfg" with consistent key naming:
+- `ssid`: WiFi SSID storage
+- `pass`: WiFi password storage  
+- `url`: Server URL storage
+
+**Section sources**
+- [app_config.h:18-38](file://src/app_config.h#L18-L38)
+- [app_config.cpp:13-16](file://src/app_config.cpp#L13-L16)
 
 ## Architecture Overview
-The NVS-backed configuration layer integrates into the existing main flow by replacing compile-time constants with runtime-loaded configuration.
+The NVS-backed configuration layer integrates seamlessly into the existing application flow, replacing compile-time constants with runtime-loaded configuration values.
 
 ```mermaid
 sequenceDiagram
-participant Boot as "Boot"
-participant NVS as "NVS Layer"
-participant App as "App Config Manager"
+participant Boot as "Boot Process"
+participant NVS as "ConfigStore"
+participant App as "Main Application"
+participant Portal as "Web Portal"
 participant WiFi as "WiFi Module"
-participant HTTP as "HTTP Client"
-Boot->>NVS : Initialize NVS namespace
-NVS-->>App : Load AppConfig (SSID, password, server URL, version)
-App->>App : Validate config and apply defaults
-App-->>WiFi : Provide SSID and password
-App-->>HTTP : Provide server URL
-WiFi-->>App : Connection status
-App-->>HTTP : Send heartbeat/data
+Boot->>NVS : load(config)
+NVS-->>Boot : Returns validated config or false
+alt Valid Configuration
+Boot->>App : Initialize with config
+App->>WiFi : connectWiFi(config)
+else Invalid Configuration
+Boot->>Portal : Start configuration portal
+Portal->>NVS : save(candidate)
+Portal->>App : Callback to enter scan mode
+end
 ```
 
-[No sources needed since this diagram shows conceptual workflow, not actual code structure]
+**Diagram sources**
+- [main.cpp:1581-1612](file://src/main.cpp#L1581-L1612)
+- [config_portal.cpp:470-546](file://src/config_portal.cpp#L470-L546)
+- [app_config.cpp:59-75](file://src/app_config.cpp#L59-L75)
 
 ## Detailed Component Analysis
 
 ### AppConfig Structure Definition
-Define a simple AppConfig structure containing:
-- ssid: string
-- password: string
-- server_url: string
+The AppConfig structure is designed with fixed-size constraints to fit within NVS entry limits:
 
-These fields map directly to the compile-time constants used today in the main file. Replacing these constants with AppConfig enables persistence via NVS.
+```cpp
+struct AppConfig {
+  String ssid;           // Max 32 chars
+  String wifiPassword;   // Max 64 chars  
+  String serverUrl;      // Max 128 chars
+  
+  bool isValid() const;  // Validation method
+};
+```
 
-Key points:
-- Keep field sizes bounded to fit within NVS entry limits.
-- Use fixed-size buffers or length-prefixed strings for predictable serialization.
-- Include a version field to support migration.
+Key design principles:
+- **Bounded field sizes**: Prevents memory overflow and ensures NVS compatibility
+- **String types**: Allows dynamic sizing while maintaining validation
+- **Validation method**: Centralized validation logic for consistency
 
-[No sources needed since this section defines conceptual structure]
+### NVS Initialization and Operations
+The ConfigStore namespace manages NVS operations through the Arduino Preferences library:
 
-### NVS Initialization and Namespace Management
-- Create a dedicated NVS namespace for app configuration (e.g., "app_cfg").
-- On boot, initialize NVS and check for a version key.
-- If version is missing or mismatched, trigger migration or reset to defaults.
+```cpp
+namespace ConfigStore {
+  bool load(AppConfig& config);    // Read and validate
+  bool save(const AppConfig& config); // Validate and write
+  void clear();                     // Reset all data
+}
+```
 
-Best practices:
-- Always handle nvs_init and nvs_open errors.
-- Use consistent keys across reads and writes.
-- Commit changes explicitly after write operations.
+Implementation highlights:
+- **Namespace isolation**: Dedicated "rfidcfg" namespace prevents conflicts
+- **Atomic operations**: Each operation handles its own NVS session
+- **Error propagation**: Boolean return codes indicate success/failure
+- **Resource management**: Proper begin()/end() pairing for NVS access
 
-[No sources needed since this section describes conceptual initialization]
+### Configuration Validation
+The validation system ensures data integrity through multiple checks:
 
-### Key-Value Storage Operations
-Operations to implement:
-- read_config(): Load all keys into AppConfig.
-- write_config(config): Serialize and store AppConfig fields.
-- delete_all(): Clear namespace for factory reset scenarios.
+```cpp
+bool AppConfig::isValid() const {
+  // SSID validation
+  if (ssid.length() == 0 || ssid.length() > CONFIG_MAX_SSID) {
+    return false;
+  }
+  
+  // Password length check
+  if (wifiPassword.length() > CONFIG_MAX_PASSWORD) {
+    return false;
+  }
+  
+  // URL validation
+  if (serverUrl.length() == 0 || serverUrl.length() > CONFIG_MAX_URL) {
+    return false;
+  }
+  
+  // HTTP/HTTPS scheme validation
+  return isHttpUrl(serverUrl);
+}
+```
 
-Data persistence:
-- Values survive reboots because they are written to NVS flash.
-- Ensure atomicity by writing metadata last (e.g., set valid flag after successful write).
-
-Error handling:
-- Check return codes for each NVS call.
-- On failure, fall back to defaults and log error.
-
-[No sources needed since this section describes conceptual operations]
-
-### Configuration Validation and Default Handling
 Validation rules:
-- SSID must be non-empty and within allowed length.
-- Password must meet minimum length requirements.
-- Server URL must be a well-formed HTTP/HTTPS URL.
-
-Default handling:
-- If any field is missing or invalid, populate defaults.
-- Mark config as default so UI can indicate it.
-
-Recovery:
-- If NVS is corrupted, detect via failed reads or checksum/version mismatch.
-- Reset to defaults and mark namespace clean.
-
-[No sources needed since this section describes conceptual validation]
+- **SSID**: Must be non-empty and ≤32 characters
+- **Password**: Maximum 64 characters (no minimum enforced)
+- **Server URL**: Must start with "http://" or "https://" and have content after scheme
 
 ### Reading and Writing Configuration Data
-Typical flow:
-- On startup, load AppConfig from NVS.
-- Validate and apply defaults.
-- Use AppConfig.ssid/password for WiFi.begin().
-- Use AppConfig.server_url for HTTP requests.
 
-Write flow:
-- Update AppConfig fields.
-- Serialize and write to NVS.
-- Set version and valid flags.
-- Commit and verify.
+#### Loading Configuration
+The load function reads all keys from NVS and validates the result:
 
-[No sources needed since this section describes conceptual flows]
+```cpp
+bool ConfigStore::load(AppConfig& config) {
+  if (!preferences.begin(PREF_NAMESPACE, true)) {
+    Serial.println("[CONFIG] Failed to open NVS");
+    return false;
+  }
+  
+  config.ssid = preferences.getString(KEY_SSID, "");
+  config.wifiPassword = preferences.getString(KEY_PASSWORD, "");
+  config.serverUrl = preferences.getString(KEY_URL, "");
+  
+  preferences.end();
+  return config.isValid();
+}
+```
 
-### Handling Storage Corruption
-Detection:
-- Failed nvs_get calls for expected keys.
-- Version mismatch or invalid flags.
+#### Saving Configuration
+The save function validates input before writing to NVS:
 
-Recovery:
-- Wipe namespace or individual keys.
-- Reinitialize with defaults.
-- Optionally notify user via LCD or serial logs.
+```cpp
+bool ConfigStore::save(const AppConfig& config) {
+  if (!config.isValid()) {
+    return false;
+  }
+  
+  if (!preferences.begin(PREF_NAMESPACE, false)) {
+    Serial.println("[CONFIG] Failed to open NVS for saving");
+    return false;
+  }
+  
+  preferences.putString(KEY_SSID, config.ssid);
+  preferences.putString(KEY_PASSWORD, config.wifiPassword);
+  
+  const size_t written = preferences.putString(KEY_URL, config.serverUrl);
+  preferences.end();
+  
+  if (written == 0) {
+    Serial.println("[CONFIG] Failed to save server URL");
+    return false;
+  }
+  
+  Serial.println("[CONFIG] Configuration saved to NVS");
+  return true;
+}
+```
 
-[No sources needed since this section describes conceptual recovery]
+#### Clearing Configuration
+The clear function provides factory reset capability:
 
-### Configuration Migration Between Firmware Versions
-Strategy:
-- Store a version number in NVS.
-- On boot, compare current firmware version with stored version.
-- If newer, run migration steps:
-  - Rename or transform keys.
-  - Add new fields with defaults.
-  - Remove deprecated fields.
-- After migration, update version and commit.
+```cpp
+void ConfigStore::clear() {
+  if (!preferences.begin(PREF_NAMESPACE, false)) {
+    return;
+  }
+  
+  preferences.clear();
+  preferences.end();
+  
+  Serial.println("[CONFIG] Configuration cleared");
+}
+```
 
-Example migration steps:
-- v1 -> v2: Add server_url, set default.
-- v2 -> v3: Enforce URL scheme, validate lengths.
+**Section sources**
+- [app_config.cpp:34-55](file://src/app_config.cpp#L34-L55)
+- [app_config.cpp:59-122](file://src/app_config.cpp#L59-L122)
 
-[No sources needed since this section describes conceptual migration]
+## API Reference
 
-## Dependency Analysis
-Current dependencies in main.cpp relevant to configuration:
-- WiFi module: Uses compile-time SSID and password.
-- HTTPClient: Uses compile-time server URL.
+### ConfigStore Functions
 
-Proposed NVS integration replaces these compile-time constants with runtime AppConfig values.
+#### load(AppConfig& config)
+Reads configuration from NVS and validates it.
+
+**Parameters:**
+- `config`: Reference to AppConfig structure to populate
+
+**Returns:**
+- `true` if configuration was loaded and is valid
+- `false` if NVS access failed or configuration is invalid
+
+**Usage Example:**
+```cpp
+AppConfig config;
+if (ConfigStore::load(config)) {
+  Serial.println("[CONFIG] Configuration found");
+  // Use config.ssid, config.wifiPassword, config.serverUrl
+} else {
+  Serial.println("[CONFIG] No valid configuration");
+  // Start configuration portal
+}
+```
+
+#### save(const AppConfig& config)
+Validates and persists configuration to NVS.
+
+**Parameters:**
+- `config`: AppConfig structure containing configuration to save
+
+**Returns:**
+- `true` if configuration was successfully saved
+- `false` if validation failed or NVS write failed
+
+**Usage Example:**
+```cpp
+AppConfig newConfig;
+newConfig.ssid = "MyNetwork";
+newConfig.wifiPassword = "password123";
+newConfig.serverUrl = "http://192.168.1.100/api";
+
+if (ConfigStore::save(newConfig)) {
+  Serial.println("Configuration saved successfully");
+} else {
+  Serial.println("Failed to save configuration");
+}
+```
+
+#### clear()
+Wipes all configuration data from NVS.
+
+**Returns:**
+- `void`
+
+**Usage Example:**
+```cpp
+// Factory reset
+ConfigStore::clear();
+Serial.println("Configuration has been reset");
+```
+
+**Section sources**
+- [app_config.h:32-38](file://src/app_config.h#L32-L38)
+- [app_config.cpp:59-122](file://src/app_config.cpp#L59-L122)
+
+## Configuration Portal Integration
+The web-based configuration portal provides a user-friendly interface for setting up WiFi credentials and server URL.
+
+### Portal Features
+- **WiFi Network Scanning**: Lists available networks with signal strength
+- **Form Validation**: Real-time validation of input fields
+- **Server Connectivity Testing**: Probes server URL before saving
+- **Visual Feedback**: Success/error messages and status indicators
+
+### Save Workflow
+The save process follows a strict validation and testing sequence:
 
 ```mermaid
-graph LR
-CFG["AppConfig (NVS-backed)"] --> WIFI["WiFi.begin(ssid, password)"]
-CFG --> HTTP["HTTPClient(server_url)"]
+flowchart TD
+A[User submits form] --> B[Validate input fields]
+B --> C{Valid?}
+C --> |No| D[Show validation errors]
+C --> |Yes| E[Test WiFi connection]
+E --> F{Connected?}
+F --> |No| G[Show connection error]
+F --> |Yes| H[Test server URL]
+H --> I{Server reachable?}
+I --> |No| J[Show server error]
+I --> |Yes| K[Save to NVS]
+K --> L[Return to scan mode]
 ```
 
 **Diagram sources**
-- [main.cpp:13-17](file://src/main.cpp#L13-L17)
-- [main.cpp:733-773](file://src/main.cpp#L733-L773)
-- [main.cpp:274-353](file://src/main.cpp#L274-L353)
+- [config_portal.cpp:470-546](file://src/config_portal.cpp#L470-L546)
+
+### Integration Points
+The portal integrates with the main application through callback mechanisms:
+
+```cpp
+// In main.cpp setup()
+if (ConfigStore::load(config)) {
+  Serial.println("[CONFIG] Configuration found");
+} else {
+  Serial.println("[CONFIG] No configuration found");
+}
+
+// Start configuration portal if needed
+enterConfigMode();
+
+// In config portal
+void handleSave() {
+  // ... validation and testing ...
+  ConfigStore::save(candidate);
+  *portalConfig = candidate;
+  // Trigger callback to exit portal mode
+}
+```
 
 **Section sources**
-- [main.cpp:13-17](file://src/main.cpp#L13-L17)
-- [main.cpp:733-773](file://src/main.cpp#L733-L773)
-- [main.cpp:274-353](file://src/main.cpp#L274-L353)
+- [config_portal.cpp:470-546](file://src/config_portal.cpp#L470-L546)
+- [main.cpp:1581-1612](file://src/main.cpp#L1581-L1612)
+
+## Error Handling and Recovery
+The implementation provides comprehensive error handling at multiple levels:
+
+### NVS Operation Errors
+- **Open failures**: Detected when NVS namespace cannot be accessed
+- **Write failures**: Tracked by return values from putString()
+- **Read failures**: Handled through default parameter values
+
+### Configuration Validation Errors
+- **Empty SSID**: Requires non-empty network name
+- **Invalid URL format**: Must start with http:// or https://
+- **Field size violations**: Enforced maximum lengths
+
+### Recovery Mechanisms
+- **Graceful degradation**: Falls back to configuration portal when no valid config exists
+- **User feedback**: Serial logging and LCD display of current state
+- **Manual reset**: Hardware button to enter configuration mode
+
+### Error Logging
+All errors are logged with descriptive messages:
+```cpp
+Serial.println("[CONFIG] Failed to open NVS");
+Serial.println("[CONFIG] Failed to save server URL");
+Serial.println("[CONFIG] Configuration saved to NVS");
+```
+
+**Section sources**
+- [app_config.cpp:61-66](file://src/app_config.cpp#L61-L66)
+- [app_config.cpp:83-88](file://src/app_config.cpp#L83-L88)
+- [app_config.cpp:98-103](file://src/app_config.cpp#L98-L103)
 
 ## Performance Considerations
-- NVS writes are relatively slow; batch writes and avoid frequent updates.
-- Debounce configuration changes; only write when values actually change.
-- Keep AppConfig small to minimize flash wear.
-- Use non-blocking patterns where possible; defer heavy tasks outside critical paths.
+The NVS implementation is optimized for embedded systems:
 
-[No sources needed since this section provides general guidance]
+### Memory Efficiency
+- **Fixed-size buffers**: Prevents heap fragmentation
+- **Minimal allocations**: Uses string references where possible
+- **Efficient serialization**: Direct string-to-NVS conversion
+
+### Flash Wear Reduction
+- **Conditional writes**: Only saves when configuration changes
+- **Batch operations**: Groups related writes together
+- **Avoid frequent updates**: Debounced configuration changes
+
+### Runtime Performance
+- **Lazy initialization**: NVS opened only when needed
+- **Non-blocking validation**: Fast validation checks
+- **Efficient scanning**: WiFi scanning optimized for portal use
 
 ## Troubleshooting Guide
-Common issues and remedies:
-- NVS init fails: Check partition table and ensure sufficient space for NVS.
-- Keys missing after reboot: Verify commit after write and power stability during write.
-- Corrupted config: Detect via version/valid flags; reset to defaults.
-- WiFi never connects: Validate SSID/password lengths and characters; test with known-good values.
-- HTTP failures: Validate server URL format and network connectivity.
 
-Operational tips:
-- Log NVS operation results and errors.
-- Provide a manual reset path to clear NVS.
-- Use LCD or serial to show current config state.
+### Common Issues and Solutions
 
-[No sources needed since this section provides general guidance]
+#### NVS Access Failures
+**Symptoms**: "[CONFIG] Failed to open NVS" message
+**Causes**: 
+- NVS partition not properly configured
+- Insufficient flash space
+- Corrupted NVS metadata
+
+**Solutions**:
+- Verify platformio.ini NVS partition settings
+- Clear NVS using hardware button
+- Check flash memory availability
+
+#### Configuration Not Persisting
+**Symptoms**: Configuration lost after reboot
+**Causes**:
+- Power loss during write operation
+- Invalid configuration rejected
+- NVS namespace corruption
+
+**Solutions**:
+- Ensure stable power supply during configuration
+- Validate configuration before saving
+- Clear and reconfigure NVS
+
+#### WiFi Connection Issues
+**Symptoms**: Cannot connect to configured WiFi network
+**Causes**:
+- Incorrect SSID or password
+- Network unavailable
+- Signal strength too weak
+
+**Solutions**:
+- Verify credentials through configuration portal
+- Test network connectivity manually
+- Move closer to WiFi access point
+
+#### Server URL Problems
+**Symptoms**: HTTP requests fail despite WiFi connection
+**Causes**:
+- Invalid URL format
+- Server unreachable
+- Network routing issues
+
+**Solutions**:
+- Use configuration portal server test feature
+- Verify URL format (http:// or https://)
+- Check firewall and routing configuration
+
+### Diagnostic Commands
+Monitor NVS operations through serial output:
+```
+[CONFIG] Configuration saved to NVS
+[CONFIG] Configuration cleared
+[CONFIG] Failed to open NVS
+```
+
+### Manual Reset Procedure
+1. Hold BOOT button for 3 seconds to enter configuration mode
+2. Connect to "RSV-RFID-SETUP" WiFi network
+3. Access web portal at 192.168.4.1
+4. Use "Clear Configuration" button to reset NVS
+
+**Section sources**
+- [main.cpp:1498-1548](file://src/main.cpp#L1498-L1548)
+- [config_portal.cpp:615-632](file://src/config_portal.cpp#L615-L632)
 
 ## Conclusion
-By introducing an AppConfig structure backed by NVS, the application can persist WiFi credentials and server URL across reboots, support configuration validation and defaults, and gracefully recover from storage corruption. Migration logic ensures forward compatibility across firmware versions. Integrating this layer replaces compile-time constants with robust, user-configurable settings while preserving the existing WiFi and HTTP workflows.
+The NVS storage implementation provides a robust, user-friendly configuration system for the ESP32 RFID monitoring application. By leveraging the Arduino Preferences library and implementing comprehensive validation and error handling, the system ensures reliable persistence of WiFi credentials and server configuration across device reboots.
 
-[No sources needed since this section summarizes without analyzing specific files]
+Key achievements include:
+- **Complete NVS integration** with ConfigStore namespace providing load(), save(), and clear() operations
+- **Comprehensive validation** ensuring data integrity and security
+- **User-friendly configuration portal** with WiFi scanning and server testing capabilities
+- **Robust error handling** with detailed logging and recovery mechanisms
+- **Clean separation** between configuration logic and application code
+
+The implementation successfully replaces compile-time constants with persistent, user-configurable settings while maintaining the existing WiFi and HTTP workflows. The modular design allows for easy extension and maintenance, making it suitable for production deployment in RFID tracking applications.

@@ -1,0 +1,14 @@
+{
+  "name": "rsv-rfid-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Dashboard server for the ESP32 UHF RFID reader with an embedded MQTT broker",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "aedes": "^1.2.0",
+    "mqtt": "^5.17.0"
+  }
+}

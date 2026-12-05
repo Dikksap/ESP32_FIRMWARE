@@ -14,10 +14,11 @@
 ## Update Summary
 **Changes Made**
 - Updated dependency analysis to reflect ArduinoJson library integration (^7.0.4)
-- Added detailed documentation for NVS storage implementation
-- Enhanced web portal functionality documentation with route handlers
-- Updated architecture diagrams to show JSON communication protocol
+- Added detailed documentation for complete NVS storage implementation with Preferences API
+- Enhanced web portal functionality documentation with captive portal, WiFi scanning, form validation, and server connectivity testing
+- Updated architecture diagrams to show JSON communication protocol and mode transitions
 - Added comprehensive troubleshooting guide for configuration issues
+- Documented route handlers for save, test, reset, and status operations with proper validation and error handling
 
 ## Table of Contents
 1. [Introduction](#introduction)
@@ -31,7 +32,7 @@
 9. [Conclusion](#conclusion)
 
 ## Introduction
-This document explains the comprehensive configuration system for an ESP32-based RFID monitoring device. The system includes persistent configuration storage using NVS (Non-Volatile Storage), a web-based configuration portal with captive portal functionality, and robust JSON communication protocol between the ESP32 firmware and Node.js server. The current implementation uses compile-time constants for initial setup but provides runtime configuration through a web interface, with all settings persisted across device reboots.
+This document explains the comprehensive configuration system for an ESP32-based RFID monitoring device. The system includes persistent configuration storage using NVS (Non-Volatile Storage), a sophisticated web-based configuration portal with captive portal functionality, WiFi scanning capabilities, real-time form validation, and robust JSON communication protocol between the ESP32 firmware and Node.js server. The current implementation provides runtime configuration through a web interface with all settings persisted across device reboots using ESP32's Preferences API.
 
 ## Project Structure
 The repository contains a complete ESP32 firmware implementation with modular configuration management:
@@ -44,21 +45,21 @@ A --> D["WiFi Connection<br/>connectWiFi()"]
 A --> E["RFID Processing<br/>parseRFIDBuffer(), processFrame()"]
 A --> F["Server Communication<br/>sendRFIDToServer(), sendHeartbeat()"]
 B --> G["NVS Storage<br/>Preferences API"]
-C --> H["HTTP Routes<br/>/save, /test, /reset, /status"]
+C --> H["HTTP Routes<br/>/save, /test, /reset, /status, /scan"]
 F --> I["ArduinoJson<br/>JSON Parsing/Serialization"]
 J["platformio.ini"] --> K["ArduinoJson@^7.0.4<br/>Library Dependency"]
 L["server.js"] --> M["Node.js Server<br/>API Endpoints"]
 ```
 
 **Diagram sources**
-- [main.cpp:1-1419](file://src/main.cpp#L1-L1419)
+- [main.cpp:1-1707](file://src/main.cpp#L1-L1707)
 - [app_config.h:1-41](file://src/app_config.h#L1-L41)
 - [config_portal.h:1-34](file://src/config_portal.h#L1-L34)
 - [platformio.ini:1-14](file://platformio.ini#L1-L14)
 - [server.js:1-866](file://server.js#L1-L866)
 
 **Section sources**
-- [main.cpp:1-1419](file://src/main.cpp#L1-L1419)
+- [main.cpp:1-1707](file://src/main.cpp#L1-L1707)
 
 ## Core Components
 
@@ -70,20 +71,23 @@ The `AppConfig` structure serves as the central configuration container holding 
 - **Server URL**: Backend API endpoint (max 128 characters, must start with http:// or https://)
 
 ### NVS Storage Implementation
-Persistent configuration storage using ESP32's Non-Volatile Storage:
+Persistent configuration storage using ESP32's Non-Volatile Storage via Preferences API:
 
 - **Namespace**: "rfidcfg" for isolated configuration data
 - **Keys**: ssid, pass, url for individual configuration parameters
 - **Validation**: Built-in validation ensures data integrity before saving
 - **Persistence**: Survives device reboots and power cycles
+- **Error Handling**: Comprehensive error reporting for storage failures
 
 ### Web Configuration Portal
-Interactive web interface for runtime configuration:
+Interactive web interface for runtime configuration with advanced features:
 
 - **Access Point**: Creates hotspot "RSV-RFID-SETUP" at 192.168.4.1
 - **Captive Portal**: Automatic redirection to configuration page
 - **Route Handlers**: /save, /test, /reset, /status, /scan endpoints
 - **Form Validation**: Real-time validation with user feedback
+- **WiFi Scanner**: AJAX-powered network discovery
+- **Server Testing**: Live connectivity testing before saving
 
 ### JSON Communication Protocol
 Robust JSON-based communication between ESP32 and server:
@@ -124,7 +128,7 @@ Portal->>NVS : Update status counters
 ```
 
 **Diagram sources**
-- [main.cpp:1273-1332](file://src/main.cpp#L1273-L1332)
+- [main.cpp:1554-1613](file://src/main.cpp#L1554-L1613)
 - [config_portal.cpp:698-742](file://src/config_portal.cpp#L698-L742)
 - [app_config.cpp:59-75](file://src/app_config.cpp#L59-L75)
 
@@ -147,8 +151,8 @@ SaveConfig --> |No| Portal
 ```
 
 **Diagram sources**
-- [main.cpp:1273-1332](file://src/main.cpp#L1273-L1332)
-- [main.cpp:1088-1157](file://src/main.cpp#L1088-L1157)
+- [main.cpp:1554-1613](file://src/main.cpp#L1554-L1613)
+- [main.cpp:1363-1414](file://src/main.cpp#L1363-L1414)
 
 ## Detailed Component Analysis
 
@@ -195,7 +199,7 @@ Storage characteristics:
 - [app_config.cpp:57-122](file://src/app_config.cpp#L57-L122)
 
 ### Web Configuration Portal
-The web portal provides a user-friendly interface for configuration management:
+The web portal provides a user-friendly interface for configuration management with advanced features:
 
 #### Route Handlers
 - **GET /**: Main configuration form with pre-filled values
@@ -210,6 +214,12 @@ The web portal provides a user-friendly interface for configuration management:
 - **WiFi Scanner**: AJAX-powered network discovery
 - **Server Testing**: Live connectivity testing before saving
 - **Responsive Design**: Mobile-friendly interface
+- **HTML Escaping**: Security measures against XSS attacks
+
+#### Captive Portal Functionality
+- **DNS Interception**: Redirects all domains to configuration page
+- **Automatic Redirection**: Seamless user experience
+- **Status Monitoring**: Periodic logging of connection status
 
 **Section sources**
 - [config_portal.cpp:275-689](file://src/config_portal.cpp#L275-L689)
@@ -272,8 +282,8 @@ Features:
 - **Recovery Logic**: Automatic reconnection on disconnection
 
 **Section sources**
-- [main.cpp:997-1056](file://src/main.cpp#L997-L1056)
-- [main.cpp:1062-1082](file://src/main.cpp#L1062-L1082)
+- [main.cpp:1273-1332](file://src/main.cpp#L1273-L1332)
+- [main.cpp:1337-1357](file://src/main.cpp#L1337-L1357)
 
 ## Dependency Analysis
 
@@ -460,7 +470,7 @@ ConfigPortal --> JsonLib
 4. Update LiquidCrystal_I2C library
 
 **Section sources**
-- [main.cpp:997-1056](file://src/main.cpp#L997-L1056)
+- [main.cpp:1273-1332](file://src/main.cpp#L1273-L1332)
 - [app_config.cpp:57-122](file://src/app_config.cpp#L57-L122)
 - [config_portal.cpp:470-632](file://src/config_portal.cpp#L470-L632)
 
@@ -473,6 +483,7 @@ Key achievements:
 - **User-Friendly Interface**: Web portal simplifies configuration management
 - **Robust Communication**: JSON protocol with error handling and retry logic
 - **Modular Architecture**: Clean separation of concerns across components
+- **Advanced Features**: WiFi scanning, server connectivity testing, captive portal functionality
 
 Future enhancements could include:
 - OTA firmware updates through the web portal

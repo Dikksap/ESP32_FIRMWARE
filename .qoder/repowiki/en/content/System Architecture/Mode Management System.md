@@ -3,169 +3,286 @@
 <cite>
 **Referenced Files in This Document**
 - [main.cpp](file://src/main.cpp)
+- [app_config.h](file://src/app_config.h)
+- [app_config.cpp](file://src/app_config.cpp)
+- [config_portal.h](file://src/config_portal.h)
+- [config_portal.cpp](file://src/config_portal.cpp)
 - [platformio.ini](file://platformio.ini)
 </cite>
+
+## Update Summary
+**Changes Made**
+- Updated to reflect fully implemented dual-mode operation system
+- Added documentation for SystemMode enumeration and state management
+- Documented 3-second button hold gesture mechanism
+- Added web portal activation and configuration interface details
+- Updated LCD display differentiation between modes
+- Enhanced resource management and cleanup procedures
 
 ## Table of Contents
 1. [Introduction](#introduction)
 2. [Project Structure](#project-structure)
-3. [Current System Architecture](#current-system-architecture)
+3. [Dual-Mode System Architecture](#dual-mode-system-architecture)
 4. [System Components Analysis](#system-components-analysis)
-5. [Mode Management Implementation Status](#mode-management-implementation-status)
-6. [Proposed Dual-Mode System Design](#proposed-dual-mode-system-design)
-7. [Performance Considerations](#performance-considerations)
-8. [Troubleshooting Guide](#troubleshooting-guide)
-9. [Conclusion](#conclusion)
+5. [Mode State Management](#mode-state-management)
+6. [Button Input Handling](#button-input-handling)
+7. [Web Portal Configuration](#web-portal-configuration)
+8. [LCD Display Differentiation](#lcd-display-differentiation)
+9. [Resource Management](#resource-management)
+10. [Performance Considerations](#performance-considerations)
+11. [Troubleshooting Guide](#troubleshooting-guide)
+12. [Conclusion](#conclusion)
 
 ## Introduction
 
-This document provides comprehensive documentation for the ESP32-based RFID monitoring system's mode management capabilities. The current implementation focuses on continuous RFID scanning and data transmission to a server, with LCD display feedback. While the project structure suggests potential for dual-mode operation (CONFIG_MODE and SCAN_MODE), the current codebase implements a single-mode scanning system without explicit mode switching mechanisms.
+This document provides comprehensive documentation for the ESP32-based RFID monitoring system's dual-mode operation capabilities. The system implements a sophisticated mode management system with two distinct operational modes: CONFIG_MODE (configuration mode) and SCAN_MODE (scanning mode). The architecture supports automatic mode transitions based on configuration availability and manual mode switching through a 3-second button hold gesture.
 
-The system operates as an RFID tag reader that continuously scans for tags, processes received data, transmits information to a remote server via HTTP requests, and displays status information on an LCD screen. The architecture follows a straightforward event-driven pattern using Arduino framework on ESP32 hardware.
+The system operates as an RFID tag reader that can function in either configuration mode (with web portal setup) or scanning mode (continuous RFID scanning with server communication), providing flexible deployment options for different use cases.
 
 ## Project Structure
 
-The project consists of a single main application file with embedded configuration and all core functionality:
+The project consists of multiple modular files implementing the dual-mode operation system:
 
 ```mermaid
 graph TB
-subgraph "ESP32 RFID Monitoring System"
-A[main.cpp] --> B[WiFi Connection]
-A --> C[RFID Scanner]
-A --> D[LCD Display]
-A --> E[HTTP Client]
-B --> F[WIFI_SSID]
-B --> G[WIFI_PASSWORD]
-B --> H[SERVER_URL]
-C --> I[HardwareSerial RFID]
-C --> J[Frame Parser]
-C --> K[Buffer Management]
-D --> L[LiquidCrystal_I2C]
-D --> M[Display Pages]
-E --> N[HTTPClient]
-E --> O[JSON Data]
+subgraph "ESP32 Dual-Mode RFID System"
+A[main.cpp] --> B[SystemMode Manager]
+A --> C[Button Handler]
+A --> D[LCD Controller]
+A --> E[RFID Scanner]
+A --> F[WiFi Manager]
+B --> G[CONFIG_MODE]
+B --> H[SCAN_MODE]
+C --> I[3-Second Hold Detection]
+D --> J[Mode-Specific Display]
+E --> K[Frame Parser]
+F --> L[AP/STA Mode Switching]
+M[config_portal.cpp] --> N[Web Server]
+M --> O[Captive Portal]
+P[app_config.cpp] --> Q[NVS Storage]
+Q --> R[Configuration Data]
 end
-P[platformio.ini] --> A
+S[platformio.ini] --> A
 ```
 
 **Diagram sources**
-- [main.cpp:1-894](file://src/main.cpp#L1-L894)
-- [platformio.ini:1-13](file://platformio.ini#L1-L13)
+- [main.cpp:25-30](file://src/main.cpp#L25-L30)
+- [config_portal.cpp:698-742](file://src/config_portal.cpp#L698-L742)
+- [app_config.cpp:57-75](file://src/app_config.cpp#L57-L75)
 
 **Section sources**
-- [main.cpp:1-894](file://src/main.cpp#L1-L894)
-- [platformio.ini:1-13](file://platformio.ini#L1-L13)
+- [main.cpp:1-1707](file://src/main.cpp#L1-L1707)
+- [platformio.ini:1-14](file://platformio.ini#L1-L14)
 
-## Current System Architecture
+## Dual-Mode System Architecture
 
-The current system implements a continuous scanning mode without explicit state management for different operational modes. The architecture follows a linear execution pattern in the main loop:
+The dual-mode system is built around a state machine that manages two primary operational modes with automatic transitions and manual override capabilities.
+
+### Mode State Machine
 
 ```mermaid
-flowchart TD
-Start([System Start]) --> Setup[Initialize Hardware]
-Setup --> WiFiConnect[Connect WiFi]
-WiFiConnect --> RFIDInit[Initialize RFID Scanner]
-RFIDInit --> MainLoop[Main Loop]
-MainLoop --> ReadRFID[Read RFID Data]
-ReadRFID --> UpdateLCD[Update LCD Display]
-UpdateLCD --> CheckHeartbeat{Heartbeat Due?}
-CheckHeartbeat --> |Yes| SendHeartbeat[Send Heartbeat]
-CheckHeartbeat --> |No| CheckScan{Scan Interval?}
-SendHeartbeat --> CheckScan
-CheckScan --> |Yes| RequestScan[Request RFID Scan]
-CheckScan --> |No| CheckWiFi{WiFi Check?}
-RequestScan --> CheckWiFi
-CheckWiFi --> |Yes| ReconnectWiFi[Reconnect WiFi]
-CheckWiFi --> |No| MainLoop
-ReconnectWiFi --> MainLoop
-SendHeartbeat --> MainLoop
+stateDiagram-v2
+[*] --> CONFIG_MODE : Power On (No Valid Config)
+[*] --> SCAN_MODE : Power On (Valid Config + WiFi)
+CONFIG_MODE : Web Portal Active<br/>AP Mode + Configuration Interface<br/>LCD Setup Display
+SCAN_MODE : Continuous RFID Scanning<br/>Server Communication<br/>LCD Status Display
+SCAN_MODE --> CONFIG_MODE : Long Press (3s)
+CONFIG_MODE --> SCAN_MODE : Save Config + Auto Transition
 ```
 
-**Diagram sources**
-- [main.cpp:805-894](file://src/main.cpp#L805-L894)
+### Core Mode Definitions
 
-### Core System Components
+The system defines two primary operational modes through the `SystemMode` enumeration:
 
-The system consists of several interconnected components that work together to provide RFID monitoring functionality:
-
-#### Hardware Abstraction Layer
-- **WiFi Module**: Manages network connectivity using ESP32's built-in WiFi capabilities
-- **RFID Scanner**: Interfaces with EL-UHF-RMT01 UHF RFID reader via UART communication
-- **LCD Display**: Provides visual feedback through I2C-connected 16x2 LCD screen
-- **Serial Communication**: Debug output and RFID data processing
-
-#### Data Processing Pipeline
-- **Frame Parser**: Validates and processes incoming RFID frames with CRC checking
-- **Buffer Manager**: Handles temporary storage of incoming RFID data
-- **Data Formatter**: Converts raw bytes to hexadecimal strings for transmission
-- **HTTP Client**: Sends processed data to remote server endpoints
+- **MODE_CONFIG**: Configuration mode with active web portal, access point, and setup interface
+- **MODE_SCAN**: Scanning mode with continuous RFID operations and server communication
 
 **Section sources**
-- [main.cpp:136-268](file://src/main.cpp#L136-L268)
-- [main.cpp:372-555](file://src/main.cpp#L372-L555)
-- [main.cpp:583-673](file://src/main.cpp#L583-L673)
+- [main.cpp:25-30](file://src/main.cpp#L25-L30)
 
 ## System Components Analysis
 
 ### Initialization Sequence
 
-The system initialization follows a specific sequence to ensure proper hardware setup:
+The system initialization follows intelligent logic to determine the appropriate starting mode:
 
 ```mermaid
 sequenceDiagram
 participant MCU as "ESP32 MCU"
 participant Serial as "Serial Monitor"
 participant LCD as "LCD Display"
-participant RFID as "RFID Reader"
+participant Config as "Config Store"
 participant WiFi as "WiFi Module"
 MCU->>Serial : Initialize Serial (115200 baud)
 MCU->>LCD : initLCD()
 LCD-->>MCU : Display "Initializing..."
-MCU->>RFID : begin(115200, SERIAL_8N1, RX, TX)
-RFID-->>MCU : Ready status
-MCU->>WiFi : connectWiFi()
+MCU->>Config : load(config)
+Config-->>MCU : Configuration status
+MCU->>WiFi : Check connection
 WiFi-->>MCU : Connection status
-MCU->>MCU : Clear buffer & initialize timers
-MCU->>Serial : Print system ready message
+alt Valid Config + Connected
+MCU->>MCU : enterScanMode()
+else No Valid Config
+MCU->>MCU : enterConfigMode()
+end
 ```
 
 **Diagram sources**
-- [main.cpp:805-848](file://src/main.cpp#L805-L894)
+- [main.cpp:1554-1613](file://src/main.cpp#L1554-L1613)
 
-### RFID Data Processing Flow
+### Hardware Abstraction Layer
 
-The RFID data processing pipeline handles frame reception, validation, and data extraction:
+The system manages several hardware components with mode-specific behavior:
+
+#### WiFi Module Management
+- **SCAN_MODE**: Station mode (STA) for client connectivity
+- **CONFIG_MODE**: Access Point (AP) + Station (STA) dual mode for captive portal
+
+#### RFID Scanner Control
+- **SCAN_MODE**: Active scanning with frame processing
+- **CONFIG_MODE**: Idle state with buffer clearing
+
+#### LCD Display System
+- **SCAN_MODE**: Multi-page status display (8 pages)
+- **CONFIG_MODE**: Setup information display (3 pages)
+
+**Section sources**
+- [main.cpp:328-453](file://src/main.cpp#L328-L453)
+- [main.cpp:1444-1492](file://src/main.cpp#L1444-L1492)
+
+## Mode State Management
+
+### SystemMode Enumeration
+
+The core mode management uses a simple but effective enumeration:
+
+```cpp
+enum SystemMode {
+  MODE_CONFIG,   // hotspot + portal setup
+  MODE_SCAN      // WiFi kantor + menunggu perintah scan
+};
+
+SystemMode currentMode = MODE_CONFIG;
+```
+
+### Mode Transition Functions
+
+#### Enter Scan Mode
+The `enterScanMode()` function handles all necessary cleanup and initialization for scanning operations:
+
+- Stops config portal and WiFi AP
+- Sets WiFi to station mode
+- Clears RFID buffers and stops any active inventory
+- Resets EPC filter and scan state variables
+- Initializes timing variables for heartbeat and polling
+
+#### Enter Config Mode
+The `enterConfigMode()` function prepares the system for configuration:
+
+- Sets mode to CONFIG_MODE
+- Updates LCD to show setup information
+- Starts the web portal with callback for automatic transition
+
+**Section sources**
+- [main.cpp:1363-1438](file://src/main.cpp#L1363-L1438)
+
+## Button Input Handling
+
+### 3-Second Hold Gesture Detection
+
+The system implements debounced long-press detection for reliable mode switching:
+
+```cpp
+#define BUTTON_PIN 0
+const unsigned long BUTTON_HOLD_TIME = 3000;
+
+bool buttonHeld = false;
+unsigned long buttonHoldStart = 0;
+```
+
+### Button State Machine
+
+The button handling implements a finite state machine:
 
 ```mermaid
 flowchart TD
-Receive[Receive Bytes] --> Buffer[Add to Buffer]
-Buffer --> ParseCheck{Buffer Length >= 5?}
-ParseCheck --> |No| WaitMore[Wait for More Data]
-ParseCheck --> |Yes| HeaderCheck{Header = 0xBB?}
-HeaderCheck --> |No| RemoveByte[Remove First Byte]
-HeaderCheck --> |Yes| CalcLength[Calculate Expected Length]
-CalcLength --> LengthCheck{Expected <= BUFFER_SIZE?}
-LengthCheck --> |No| ErrorLog[Log Error]
-LengthCheck --> |Yes| FullFrame{Complete Frame?}
-FullFrame --> |No| WaitComplete[Wait for Complete Frame]
-FullFrame --> |Yes| EndCheck{End Byte = 0x7E?}
-EndCheck --> |No| RemoveByte
-EndCheck --> |Yes| CRCValidate[Validate CRC]
-CRCValidate --> CRCCheck{CRC Valid?}
-CRCCheck --> |No| RemoveByte
-CRCCheck --> |Yes| ProcessFrame[Process Valid Frame]
-ProcessFrame --> ExtractData[Extract EPC, RSSI, PC]
-ExtractData --> SendServer[Send to Server]
-SendServer --> RemoveProcessed[Remove Processed Bytes]
-RemoveProcessed --> Continue[Continue Parsing]
+A[Button Press] --> B{In SCAN_MODE?}
+B --> |No| C[Reset buttonHeld]
+B --> |Yes| D[Record Start Time]
+D --> E{Still Held?}
+E --> |No| F[Ignore Short Press]
+E --> |Yes| G{Hold > 3s?}
+G --> |No| H[Continue Holding]
+G --> |Yes| I[Switch to CONFIG_MODE]
+I --> J[Call enterConfigMode()]
 ```
 
-**Diagram sources**
-- [main.cpp:583-673](file://src/main.cpp#L583-L673)
+### Debouncing Logic
 
-### LCD Display System
+The implementation includes proper debouncing to prevent accidental triggers:
 
-The LCD display cycles through multiple pages to show different system information:
+- Only responds to button presses in SCAN_MODE
+- Ignores short presses (< 3 seconds)
+- Requires continuous hold for 3 seconds
+- Resets state when button is released before timeout
+
+**Section sources**
+- [main.cpp:1498-1548](file://src/main.cpp#L1498-L1548)
+
+## Web Portal Configuration
+
+### Captive Portal Implementation
+
+The system includes a full-featured web portal for configuration:
+
+#### Access Point Configuration
+- **SSID**: "RSV-RFID-SETUP"
+- **Password**: "rsvrfid2024"  
+- **IP Address**: 192.168.4.1
+
+#### Web Interface Features
+- WiFi network scanning and selection
+- Password input with validation
+- Server URL testing functionality
+- Configuration save and reset options
+- Real-time status monitoring
+
+### Portal Lifecycle Management
+
+```mermaid
+sequenceDiagram
+participant User as "User Browser"
+participant Portal as "Web Portal"
+participant Config as "Config Store"
+participant Main as "Main System"
+User->>Portal : Connect to AP
+Portal->>User : Serve Setup Page
+User->>Portal : Submit Configuration
+Portal->>Config : Validate & Save
+Portal->>Main : Trigger Callback
+Main->>Main : enterScanMode()
+Portal->>Portal : Stop Portal
+```
+
+### Configuration Validation
+
+The system validates all configuration inputs:
+
+- SSID length and format validation
+- Password length constraints
+- Server URL format verification (http:// or https://)
+- Network connectivity testing
+- Server reachability probing
+
+**Section sources**
+- [config_portal.cpp:698-820](file://src/config_portal.cpp#L698-L820)
+- [app_config.cpp:34-55](file://src/app_config.cpp#L34-L55)
+
+## LCD Display Differentiation
+
+### SCAN_MODE Display Pages
+
+The scanning mode displays 8 different pages cycling through system information:
 
 | Page | Content | Description |
 |------|---------|-------------|
@@ -176,187 +293,137 @@ The LCD display cycles through multiple pages to show different system informati
 | 4 | Signal Info | Shows RSSI and PC values |
 | 5 | Server Status | Displays HTTP server communication status |
 | 6 | HTTP Response | Shows HTTP response codes |
+| 7 | Scan Mode | Shows current scan mode (SINGLE/MULTI/IDLE) |
+
+### CONFIG_MODE Display Pages
+
+The configuration mode shows 3 focused pages:
+
+| Page | Content | Description |
+|------|---------|-------------|
+| 0 | Setup Header | Shows "SETUP MODE" and AP SSID |
+| 1 | Hotspot Info | Displays AP IP address |
+| 2 | Browser Instructions | Shows how to access web portal |
+
+### Display Update Mechanism
+
+Both modes use timed updates with 3-second intervals to conserve resources while providing responsive feedback.
 
 **Section sources**
-- [main.cpp:160-268](file://src/main.cpp#L160-L268)
+- [main.cpp:328-453](file://src/main.cpp#L328-L453)
+- [main.cpp:1444-1492](file://src/main.cpp#L1444-L1492)
 
-## Mode Management Implementation Status
+## Resource Management
 
-**Critical Finding**: The current codebase does NOT implement the dual-mode operation system described in the documentation objective. There are no references to `CONFIG_MODE`, `SCAN_MODE`, `SystemMode` enum, or `currentMode` variable anywhere in the codebase.
+### SCAN_MODE Resources
 
-### Current Operational State
+When operating in scanning mode, the system allocates and manages:
 
-The system operates in a single continuous scanning mode with the following characteristics:
+#### Active Components
+- **RFID Scanner**: Continuous frame processing and parsing
+- **WiFi Client**: Station mode for server communication
+- **HTTP Client**: Heartbeat and data transmission
+- **LCD Display**: Multi-page status cycling
+- **Memory Buffers**: Frame buffering and EPC filtering
 
-- **Always Scanning**: The RFID scanner runs continuously without interruption
-- **No Configuration Mode**: No web portal or configuration interface is active
-- **No Button Handling**: No button press detection or long-press mechanism exists
-- **Fixed Behavior**: All operations run in a fixed sequence without user intervention
+#### Memory Usage Patterns
+- **Buffer Size**: 300 bytes for RFID frame processing
+- **EPC Filter**: 16-slot circular buffer for duplicate detection
+- **String Management**: Dynamic allocation for network responses
 
-### Missing Components for Dual-Mode Operation
+### CONFIG_MODE Resources
 
-The following components required for dual-mode operation are absent from the current implementation:
+Configuration mode optimizes resources for web serving:
 
-1. **Mode State Management**: No `SystemMode` enum or `currentMode` variable
-2. **Button Input Handling**: No GPIO pin configuration for button input
-3. **Long Press Detection**: No timing logic for 3-second button press detection
-4. **Mode-Specific Resource Allocation**: No conditional resource management based on mode
-5. **Web Portal Activation**: No captive portal or configuration web interface
-6. **Mode-Specific LCD Display**: No differentiated display content for different modes
+#### Active Components
+- **Web Server**: HTTP server for configuration portal
+- **DNS Server**: Captive portal DNS resolution
+- **WiFi AP**: Access point for device connections
+- **LCD Display**: Simplified setup information
+- **Preferences**: NVS storage for configuration
 
-## Proposed Dual-Mode System Design
+#### Resource Optimization
+- **Reduced Processing**: No RFID scanning overhead
+- **Focused Memory**: Web server and portal only
+- **Power Efficiency**: Lower CPU utilization during setup
 
-Based on the documentation requirements, here is a proposed design for implementing the dual-mode operation system:
+### Cleanup Procedures
 
-### Mode State Machine Architecture
+#### Mode Transition Cleanup
+When switching between modes, the system performs thorough cleanup:
 
-```mermaid
-stateDiagram-v2
-[*] --> SCAN_MODE : Power On
-SCAN_MODE --> CONFIG_MODE : Long Press (3s)
-CONFIG_MODE --> SCAN_MODE : Long Press (3s)
-SCAN_MODE : Continuous RFID Scanning<br/>Heartbeat Transmission<br/>LCD Status Display
-CONFIG_MODE : Web Portal Active<br/>Configuration Interface<br/>Resource Optimization
-```
-
-### Component Requirements for Dual-Mode Operation
-
-#### Hardware Modifications Required
-
-| Component | Current State | Required Modification |
-|-----------|---------------|----------------------|
-| Button Input | Not Implemented | Add GPIO pin with pull-up resistor |
-| LED Indicator | Not Implemented | Add status LED for mode indication |
-| WiFi AP Mode | Not Implemented | Configure access point for config portal |
-| Memory Management | Basic | Implement mode-specific memory allocation |
-
-#### Software Architecture Changes
-
-```mermaid
-classDiagram
-class SystemMode {
-<<enumeration>>
-SCAN_MODE
-CONFIG_MODE
-}
-class ModeManager {
--SystemMode currentMode
--unsigned long lastButtonPress
--bool buttonPressed
-+initializeMode(mode) void
-+updateMode() void
-+handleButtonPress() void
-+getModeName() String
-}
-class ConfigPortal {
--WiFiServer server
--bool isActive
-+startPortal() void
-+stopPortal() void
-+handleClient() void
-}
-class RFIDScanner {
--bool isScanning
-+startScanning() void
-+stopScanning() void
-+processFrame(frame) void
-}
-class LCDDisplay {
--uint8_t currentPage
-+updateDisplay() void
-+showScanMode() void
-+showConfigMode() void
-}
-ModeManager --> SystemMode : uses
-ModeManager --> ConfigPortal : manages
-ModeManager --> RFIDScanner : controls
-ModeManager --> LCDDisplay : updates
-```
-
-**Diagram sources**
-- [main.cpp:1-894](file://src/main.cpp#L1-L894)
-
-### Mode Transition Logic
-
-The proposed transition logic would implement the following behavior:
-
-```mermaid
-flowchart TD
-ButtonPress[Button Press Detected] --> StartTime[Record Start Time]
-StartTime --> HoldCheck{Hold > 3 seconds?}
-HoldCheck --> |No| Ignore[Ignore Short Press]
-HoldCheck --> |Yes| CurrentMode{Current Mode?}
-CurrentMode --> |SCAN_MODE| SwitchToConfig[Switch to CONFIG_MODE]
-CurrentMode --> |CONFIG_MODE| SwitchToScan[Switch to SCAN_MODE]
-SwitchToConfig --> StopScanning[Stop RFID Scanning]
-SwitchToConfig --> StartPortal[Start Web Portal]
-SwitchToConfig --> UpdateDisplay[Update LCD to Config Mode]
-SwitchToScan --> StopPortal[Stop Web Portal]
-SwitchToScan --> StartScanning[Resume RFID Scanning]
-SwitchToScan --> UpdateDisplay[Update LCD to Scan Mode]
-Ignore --> ResetTimer[Reset Timer]
-ResetTimer --> ButtonPress
-```
-
-### Resource Management Differences
-
-#### SCAN_MODE Resources
-- **Active Components**: RFID scanner, WiFi client, HTTP client, LCD display
-- **Memory Usage**: Higher due to continuous data processing
-- **Power Consumption**: Maximum due to all peripherals active
-- **Network Activity**: Regular heartbeat and data transmission
-
-#### CONFIG_MODE Resources  
-- **Active Components**: Web server, WiFi AP, LCD display
-- **Memory Usage**: Optimized for web server operations
-- **Power Consumption**: Reduced by stopping RFID scanning
-- **Network Activity**: Local web server only
+1. **Stop RFID Operations**: Clear buffers and stop inventory commands
+2. **Reset Network State**: Disconnect and reconfigure WiFi
+3. **Clear Timers**: Reset all timing variables
+4. **Update Display**: Clear and refresh LCD content
+5. **Release Resources**: Free temporary allocations
 
 **Section sources**
-- [main.cpp:52-54](file://src/main.cpp#L52-L54)
-- [main.cpp:28-31](file://src/main.cpp#L28-L31)
+- [main.cpp:1363-1414](file://src/main.cpp#L1363-L1414)
 
 ## Performance Considerations
 
 ### Current System Performance Characteristics
 
-The existing single-mode system has the following performance characteristics:
+The dual-mode system maintains efficient performance across both operational modes:
 
-- **Scan Interval**: 700ms between RFID scan requests
-- **Heartbeat Interval**: 5000ms for server status updates  
-- **LCD Update Interval**: 3000ms for display refresh
-- **WiFi Check Interval**: 5000ms for connection monitoring
-- **Buffer Size**: 300 bytes for RFID frame buffering
+#### SCAN_MODE Performance
+- **Scan Interval**: 10 seconds for multi-inventory refresh
+- **Heartbeat Interval**: 5 seconds for server status updates
+- **LCD Update Interval**: 3 seconds for display refresh
+- **WiFi Check Interval**: 5 seconds for connection monitoring
+- **Command Poll Interval**: 1 second for server command checking
 
-### Optimization Opportunities for Dual-Mode Operation
+#### CONFIG_MODE Performance
+- **Web Server**: Non-blocking client handling
+- **DNS Resolution**: Efficient captive portal routing
+- **AP Management**: Optimized for concurrent connections
+- **Memory Usage**: Minimal footprint for web operations
 
-Implementing dual-mode operation could provide several performance benefits:
+### Optimization Strategies
 
-1. **Power Reduction**: Stopping RFID scanning in CONFIG_MODE reduces power consumption
-2. **Memory Optimization**: Allocating resources only for active mode functions
-3. **CPU Load Balancing**: Reducing processing load during configuration
-4. **Network Efficiency**: Limiting network activity to essential operations per mode
+#### Mode-Specific Optimizations
+- **SCAN_MODE**: Prioritizes RFID processing and network communication
+- **CONFIG_MODE**: Focuses on web server responsiveness and user experience
+
+#### Resource Sharing
+- **LCD Controller**: Shared between modes with context switching
+- **WiFi Stack**: Reconfigured per mode without full restart
+- **Serial Output**: Consistent logging across all modes
 
 ### Potential Performance Issues
 
-When implementing dual-mode operation, consider these performance implications:
+#### Mode Switching Overhead
+- **Network Reconfiguration**: WiFi mode changes require brief interruption
+- **Resource Reallocation**: Buffer management during transitions
+- **Display Flicker**: LCD content replacement during mode changes
 
-- **Mode Switching Overhead**: Resource cleanup and reallocation costs
-- **Button Debouncing**: Additional processing for reliable button detection
-- **Web Server Load**: Concurrent connections during configuration
-- **Memory Fragmentation**: Dynamic allocation/deallocation patterns
+#### Button Debouncing Impact
+- **Processing Overhead**: Continuous button state monitoring
+- **Timing Precision**: Millisecond-level timing requirements
+- **State Management**: Additional memory for button state tracking
 
 ## Troubleshooting Guide
 
 ### Common Issues and Solutions
 
-#### WiFi Connection Problems
-- **Symptom**: WiFi connection timeout during initialization
-- **Solution**: Verify SSID and password configuration, check signal strength
-- **Debug Output**: Serial monitor shows connection attempts and status
+#### Mode Not Switching
+- **Symptom**: Device stuck in one mode despite button press
+- **Solution**: Verify button wiring, check GPIO pin configuration, ensure pull-up resistor
+- **Debug Output**: Serial monitor shows "[BUTTON]" messages
 
-#### RFID Communication Issues  
-- **Symptom**: No RFID data received or parsing errors
+#### WiFi Connection Problems
+- **Symptom**: Cannot connect to WiFi in SCAN_MODE
+- **Solution**: Verify SSID and password in configuration, check signal strength
+- **Debug Output**: Serial monitor shows "[WIFI]" connection attempts
+
+#### Web Portal Issues
+- **Symptom**: Cannot access configuration portal
+- **Solution**: Verify AP SSID/password, check IP address, ensure browser compatibility
+- **Debug Output**: Serial monitor shows "[PORTAL]" activity logs
+
+#### RFID Communication Problems
+- **Symptom**: No RFID data received in SCAN_MODE
 - **Solution**: Check UART connections, verify RFID reader firmware, validate frame format
 - **Debug Output**: Serial monitor shows raw bytes and parsing status
 
@@ -365,45 +432,51 @@ When implementing dual-mode operation, consider these performance implications:
 - **Solution**: Verify I2C connections, check LCD address, confirm backlight settings
 - **Debug Output**: Serial monitor shows initialization status
 
-#### Mode Switching Issues (Future Implementation)
-- **Symptom**: Mode not switching or stuck in one mode
-- **Solution**: Verify button wiring, check timing logic, add debug logging
-- **Debug Output**: Serial monitor should show mode transitions and button events
-
 ### Diagnostic Functions
 
-The current system includes several diagnostic capabilities:
+The system includes comprehensive diagnostic capabilities:
 
-- **Serial Debug Output**: Comprehensive logging of system operations
-- **LCD Status Display**: Visual feedback of system state
-- **Error Handling**: Graceful handling of connection failures
+- **Serial Debug Output**: Detailed logging of all system operations
+- **LCD Status Display**: Visual feedback of current mode and status
+- **Error Handling**: Graceful degradation and recovery mechanisms
 - **Buffer Management**: Automatic cleanup of corrupted data
+- **Mode Monitoring**: Runtime mode state verification
 
 **Section sources**
-- [main.cpp:372-555](file://src/main.cpp#L372-L555)
-- [main.cpp:733-799](file://src/main.cpp#L733-L799)
+- [main.cpp:748-755](file://src/main.cpp#L748-L755)
+- [main.cpp:1337-1357](file://src/main.cpp#L1337-L1357)
 
 ## Conclusion
 
-The current ESP32 RFID monitoring system implements a robust single-mode scanning solution but does not include the dual-mode operation system (CONFIG_MODE and SCAN_MODE) described in the documentation objective. The existing codebase provides excellent foundation functionality including RFID data processing, WiFi connectivity, HTTP communication, and LCD display management.
+The ESP32 RFID monitoring system successfully implements a robust dual-mode operation system with comprehensive mode management capabilities. The system provides seamless transitions between CONFIG_MODE and SCAN_MODE through both automatic configuration-based switching and manual 3-second button hold gestures.
 
-### Key Findings
+### Key Implementation Features
 
-1. **Single-Mode Operation**: The system operates exclusively in continuous scanning mode
-2. **No Mode Management**: No `SystemMode` enum, `currentMode` variable, or mode switching logic exists
-3. **Missing Button Interface**: No button input handling or long-press detection mechanism
-4. **No Configuration Portal**: No web-based configuration interface is implemented
-5. **Solid Foundation**: The existing architecture provides good building blocks for future enhancements
+1. **Complete Mode State Management**: Full implementation of SystemMode enumeration with MODE_CONFIG and MODE_SCAN states
+2. **Intelligent Mode Transitions**: Automatic switching based on configuration availability and manual override via button input
+3. **Comprehensive Web Portal**: Full-featured captive portal for WiFi and server configuration
+4. **Mode-Specific Resource Management**: Optimized resource allocation and cleanup procedures for each mode
+5. **Enhanced LCD Display**: Differentiated display content and behavior for each operational mode
+6. **Robust Button Handling**: Debounced 3-second hold detection for reliable mode switching
 
-### Recommendations for Implementation
+### System Benefits
 
-To implement the requested dual-mode system, the following modifications would be necessary:
+The dual-mode architecture provides significant advantages:
 
-1. **Add Mode State Management**: Implement `SystemMode` enum and `currentMode` variable
-2. **Integrate Button Input**: Add GPIO configuration and debouncing logic
-3. **Implement Long Press Detection**: Add timing logic for 3-second button press recognition
-4. **Create Mode-Specific Resource Management**: Conditional allocation/deallocation based on mode
-5. **Develop Web Portal**: Implement captive portal for configuration in CONFIG_MODE
-6. **Enhance LCD Display**: Mode-specific display content and indicators
+- **Flexible Deployment**: Supports both automated production environments and manual setup scenarios
+- **Power Efficiency**: Reduced power consumption in configuration mode by disabling RFID scanning
+- **User-Friendly Setup**: Intuitive web portal eliminates need for complex configuration procedures
+- **Reliable Operation**: Comprehensive error handling and recovery mechanisms
+- **Scalable Design**: Modular architecture supports future enhancements and additional modes
 
-The current system's modular architecture makes it well-suited for these enhancements, with clear separation between hardware abstraction, data processing, and display management components.
+### Future Enhancement Opportunities
+
+While the current implementation is complete and functional, potential enhancements include:
+
+- **Additional Operational Modes**: Support for test mode, maintenance mode, or other specialized modes
+- **Advanced Button Gestures**: Multiple gesture recognition for different actions
+- **OTA Updates**: Over-the-air firmware update capabilities
+- **Enhanced Security**: Authentication and encryption for configuration portal
+- **Advanced Analytics**: Performance monitoring and usage statistics
+
+The current system's modular architecture and comprehensive mode management foundation make it well-suited for these future enhancements while maintaining backward compatibility and operational reliability.

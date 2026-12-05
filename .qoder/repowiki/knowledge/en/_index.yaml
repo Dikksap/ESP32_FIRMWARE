@@ -3,17 +3,12 @@ schema_version: 1
 locale: en-US
 branch: master
 nodes_managed: true
-exported_at: "2026-12-04T18:25:37Z"
+exported_at: "2026-12-04T18:55:49Z"
 modules:
     "":
-        dir_name: ESP32 RFID Tag Scanner Firmware with Config Portal
-        title: ESP32 RFID Tag Scanner Firmware with Config Portal
-        scope:
-            - scripts/
-            - src/
-            - .gitignore
-            - platformio.ini
-            - compile_commands.json
+        dir_name: RSV RFID ESP32 Firmware & Node.js Server
+        title: RSV RFID ESP32 Firmware & Node.js Server
+        scope: []
         source_files: []
         children: []
         depends_on: []

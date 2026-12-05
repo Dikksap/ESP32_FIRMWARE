@@ -1,7 +1,7 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
-#include <HTTPClient.h>
+#include <PubSubClient.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
 #include <ArduinoJson.h>
@@ -57,12 +57,67 @@ uint8_t configLcdPage = 0;
 // RFID EL-UHF-RMT01
 // ==================================================
 
+// Pemetaan pin UART2. Nilai di bawah adalah nomor GPIO
+// ESP32, BUKAN label silkscreen:
+//   RFID_RX = GPIO yang menerima data DARI reader (TX reader)
+//   RFID_TX = GPIO yang mengirim perintah KE reader (RX reader)
+//
+// Wiring yang terbukti bekerja pada unit ini:
+//   reader TX -> GPIO17, reader RX -> GPIO16
+// Bila reader TX justru terpasang di GPIO16, tukar kedua
+// nilai ini. probeReaderModule() saat boot akan langsung
+// melaporkan bila pemetaan pin atau baud rate salah.
 #define RFID_RX 17
 #define RFID_TX 16
+
+// Modul EL-UHF-RMT01 memakai format UART 8N1. Nilai ini
+// harus sama dengan baud rate yang tersimpan di modul
+// (dapat diubah lewat perintah 0x11).
+const uint32_t RFID_BAUD = 115200;
+
+// Buffer RX hardware UART2 diperbesar agar byte notification
+// tidak hilang ketika loop sedang mengerjakan MQTT/LCD.
+// Harus dipasang sebelum RFID.begin().
+const size_t RFID_UART_RX_BUFFER = 2048;
+
+// Jumlah byte maksimum yang dikuras dari UART per
+// pemanggilan readRFID() agar loop utama tetap berjalan
+// (MQTT, LCD, heartbeat) saat reader mengalirkan frame.
+const size_t RFID_DRAIN_LIMIT = 512;
+
+// Konstanta protokol frame EL-UHF-RMT01
+// Header | Type | CMD | PL(2) | Parameter | CRC | End
+const uint8_t RFID_HEADER = 0xBB;
+const uint8_t RFID_END_BYTE = 0x7E;
+
+const uint8_t RFID_TYPE_HOST_COMMAND = 0x00;
+const uint8_t RFID_TYPE_RESPONSE = 0x01;
+const uint8_t RFID_TYPE_NOTIFICATION = 0x02;
+
+const uint8_t RFID_CMD_INVENTORY = 0x22;
+const uint8_t RFID_CMD_MULTI_INVENTORY = 0x27;
+const uint8_t RFID_CMD_STOP_MULTI = 0x28;
+const uint8_t RFID_CMD_ERROR = 0xFF;
+
+// Parameter error response: tidak ada tag / CRC tag salah
+const uint8_t RFID_ERROR_NO_TAG = 0x15;
+
+// Header + Type + CMD + PL + CRC + End
+const size_t RFID_FRAME_OVERHEAD = 7;
+
+// PL terbesar yang diterima parser. 7 + 251 = 258 byte
+// sehingga masih muat di BUFFER_SIZE (300 byte).
+const uint16_t RFID_MAX_PARAMETER_LENGTH = 251;
+
+// Batas panjang EPC menurut EPC Class 1 Gen2:
+// 1..31 word, yaitu 2..62 byte.
+const size_t RFID_MIN_EPC_LENGTH = 2;
+const size_t RFID_MAX_EPC_LENGTH = 62;
 
 HardwareSerial RFID(2);
 
 // Single Inventory Command (0x22)
+// CRC = 00 + 22 + 00 + 00 = 0x22
 const uint8_t SINGLE_INVENTORY[] = {
   0xBB, 0x00, 0x22, 0x00,
   0x00, 0x22, 0x7E
@@ -78,10 +133,34 @@ const uint8_t MULTI_INVENTORY[] = {
 };
 
 // Stop Multiple Inventory (0x28)
+// CRC = 00 + 28 + 00 + 00 = 0x28
 const uint8_t STOP_MULTI_INVENTORY[] = {
   0xBB, 0x00, 0x28, 0x00,
   0x00, 0x28, 0x7E
 };
+
+// Get Interrogator module information (0x03)
+// Parameter 0x00 = hardware version
+// CRC = 00 + 03 + 00 + 01 + 00 = 0x04
+const uint8_t GET_MODULE_INFO[] = {
+  0xBB, 0x00, 0x03, 0x00,
+  0x01, 0x00, 0x04, 0x7E
+};
+
+// ==================================================
+// DEBUG FRAME RFID
+// ==================================================
+
+// Set 0 untuk mematikan dump frame di produksi.
+// Dump juga bisa diubah saat runtime lewat perintah MQTT
+// {"debug":true} / {"debug":false}.
+#define RFID_DEBUG_FRAMES 1
+
+// Batas dump per detik agar loop tidak tersendat, terutama
+// pada mode MULTI yang mengalirkan frame sangat cepat.
+#define RFID_DEBUG_DUMP_PER_SEC 10
+
+bool rfidDebugFrames = (RFID_DEBUG_FRAMES != 0);
 
 // ==================================================
 // INTERVAL
@@ -91,8 +170,25 @@ const unsigned long MULTI_REFRESH_INTERVAL = 10000;
 const unsigned long HEARTBEAT_INTERVAL = 5000;
 const unsigned long WIFI_CHECK_INTERVAL = 5000;
 
-const unsigned long COMMAND_POLL_INTERVAL = 1000;
 const unsigned long SINGLE_SCAN_TIMEOUT = 2500;
+
+// Interval ringkasan statistik parser di Serial Monitor
+const unsigned long RFID_STATS_INTERVAL = 30000;
+
+// Timeout jawaban modul saat probe identitas (0x03)
+const unsigned long RFID_PROBE_TIMEOUT = 800;
+
+const size_t RFID_PROBE_BUFFER = 96;
+
+// ==================================================
+// MQTT
+// ==================================================
+
+const unsigned long MQTT_RETRY_INTERVAL = 5000;
+const uint16_t MQTT_KEEP_ALIVE_SEC = 15;
+const uint16_t MQTT_SOCKET_TIMEOUT_SEC = 2;
+const uint16_t MQTT_BUFFER_SIZE = 768;
+const uint16_t MQTT_PAYLOAD_SIZE = 768;
 
 // ==================================================
 // MODE SCAN YANG DIKENDALIKAN SERVER
@@ -112,7 +208,6 @@ uint32_t serverCommandSeq = 0;
 bool commandSynced = false;
 
 unsigned long singleScanStart = 0;
-unsigned long lastCommandPoll = 0;
 
 // ==================================================
 // PERINTAH KE READER
@@ -122,6 +217,26 @@ void requestRFIDScan();
 void startMultiInventory();
 void stopMultiInventory();
 
+void applyServerCommand(
+  const String& mode,
+  bool single,
+  uint32_t seq
+);
+
+void onMqttMessage(
+  char* topic,
+  byte* payload,
+  unsigned int length
+);
+
+bool publishTelemetry(
+  String epc,
+  String rssi,
+  String pc,
+  String rawFrame,
+  const char* event
+);
+
 // ==================================================
 // FILTER EPC DUPLIKAT
 // ==================================================
@@ -130,6 +245,11 @@ void stopMultiInventory();
 // terdeteksi. Timer di-refresh setiap kali tag yang
 // sama terbaca lagi, jadi tag baru dikirim kembali
 // setelah hilang lebih lama dari TTL ini.
+//
+// Catatan: filter ini HANYA meredam pengiriman ulang.
+// Ia tidak pernah dipakai untuk memperbaiki EPC yang
+// tidak konsisten, karena EPC sudah divalidasi (CRC tag,
+// PC, dan format) sebelum sampai ke sini.
 
 const unsigned long EPC_DUPLICATE_TTL = 5000;
 
@@ -156,7 +276,18 @@ bool isDuplicateEpc(const String& epc) {
 
   const unsigned long now = millis();
 
+  int16_t emptySlot = -1;
+
   for (uint8_t i = 0; i < EPC_FILTER_SLOTS; i++) {
+
+    if (epcFilterTag[i].length() == 0) {
+
+      if (emptySlot < 0) {
+        emptySlot = (int16_t)i;
+      }
+
+      continue;
+    }
 
     if (epcFilterTag[i] != epc) {
       continue;
@@ -176,16 +307,29 @@ bool isDuplicateEpc(const String& epc) {
     return false;
   }
 
-  // EPC baru: simpan ke slot berikutnya
-  epcFilterTag[epcFilterNext] = epc;
+  // EPC baru: pakai slot kosong lebih dulu agar tag yang
+  // masih aktif tidak tergusur oleh rotasi slot
 
-  epcFilterTime[epcFilterNext] = now;
+  uint8_t slot = 0;
 
-  epcFilterNext++;
+  if (emptySlot >= 0) {
 
-  if (epcFilterNext >= EPC_FILTER_SLOTS) {
-    epcFilterNext = 0;
+    slot = (uint8_t)emptySlot;
+
+  } else {
+
+    slot = epcFilterNext;
+
+    epcFilterNext++;
+
+    if (epcFilterNext >= EPC_FILTER_SLOTS) {
+      epcFilterNext = 0;
+    }
   }
+
+  epcFilterTag[slot] = epc;
+
+  epcFilterTime[slot] = now;
 
   return false;
 }
@@ -205,9 +349,9 @@ size_t bufferLength = 0;
 
 unsigned long counter = 0;
 
-unsigned long lastScanRequest = 0;
 unsigned long lastHeartbeat = 0;
 unsigned long lastWiFiCheck = 0;
+unsigned long lastStatsLog = 0;
 
 // ==================================================
 // STATUS
@@ -219,9 +363,54 @@ String lastPC = "-";
 
 String serverStatus = "WAITING";
 
-int lastHTTPCode = 0;
-
 bool readerReady = false;
+
+// Waktu frame valid terakhir diterima dari reader. Dipakai
+// agar perintah 0x27 tidak dikirim ulang saat reader masih
+// mengalirkan notification.
+unsigned long lastReaderFrameTime = 0;
+
+// Statistik untuk pengujian (hanya tampil di Serial)
+unsigned long frameAcceptedTotal = 0;
+unsigned long frameRejectedTotal = 0;
+unsigned long parserRejectedTotal = 0;
+
+// Statistik parser: jumlah EPC berbeda yang pernah lolos validasi
+#define EPC_HISTORY_SLOTS 32
+
+String epcHistory[EPC_HISTORY_SLOTS];
+uint8_t epcHistoryCount = 0;
+
+void rememberValidatedEpc(const String& epc) {
+
+  for (uint8_t i = 0; i < epcHistoryCount; i++) {
+
+    if (epcHistory[i] == epc) {
+      return;
+    }
+  }
+
+  if (epcHistoryCount < EPC_HISTORY_SLOTS) {
+
+    epcHistory[epcHistoryCount] = epc;
+    epcHistoryCount++;
+  }
+}
+
+// ==================================================
+// MQTT
+// ==================================================
+
+WiFiClient mqttNet;
+PubSubClient mqtt(mqttNet);
+
+String deviceId = "esp32";
+
+String telemetryTopic;
+String statusTopic;
+String commandTopic;
+
+unsigned long lastMqttAttempt = 0;
 
 // ==================================================
 // BYTE TO HEX
@@ -264,6 +453,393 @@ uint8_t calculateFrameCRC(
   }
 
   return (uint8_t)(total & 0xFF);
+}
+
+// ==================================================
+// CRC TAG EPC GEN2
+// ==================================================
+
+// CRC-16/CCITT (poly 0x1021, init 0xFFFF), dikirim
+// oleh tag dalam bentuk 1's complement, MSB first.
+
+uint16_t calculateTagCrc(
+  const uint8_t* data,
+  size_t length
+) {
+
+  uint16_t crc = 0xFFFF;
+
+  for (size_t i = 0; i < length; i++) {
+
+    crc ^= (uint16_t)data[i] << 8;
+
+    for (uint8_t bit = 0; bit < 8; bit++) {
+
+      if (crc & 0x8000) {
+        crc = (uint16_t)((crc << 1) ^ 0x1021);
+      } else {
+        crc = (uint16_t)(crc << 1);
+      }
+    }
+  }
+
+  return (uint16_t)(crc ^ 0xFFFF);
+}
+
+// ==================================================
+// VALIDASI FRAME INVENTORY
+// ==================================================
+
+// Notification inventory dari EL-UHF-RMT01:
+//
+// Header | Type | CMD | PL | RSSI | PC | EPC | CRC tag | CRC frame | End
+// BB     | 02   | 22  | 2B | 1B   | 2B | nB  | 2B      | 1B        | 7E
+//
+// PL = 1 (RSSI) + 2 (PC) + n (EPC) + 2 (CRC tag) = n + 5
+// Sehingga jumlah byte EPC = PL - 5.
+
+enum FrameVerdict {
+
+  FRAME_VALID,
+  FRAME_BAD_END_BYTE,
+  FRAME_BAD_FRAME_CHECKSUM,
+  FRAME_TOO_SHORT,
+  FRAME_NOT_INVENTORY,
+  FRAME_PARAMETER_INVALID,
+  FRAME_EPC_LENGTH_INVALID,
+  FRAME_PC_LENGTH_MISMATCH,
+  FRAME_EPC_FORMAT_INVALID,
+  FRAME_TAG_CRC_MISMATCH
+};
+
+const char* verdictName(FrameVerdict verdict) {
+
+  switch (verdict) {
+
+    case FRAME_VALID:              return "VALID";
+    case FRAME_BAD_END_BYTE:       return "END BYTE SALAH";
+    case FRAME_BAD_FRAME_CHECKSUM: return "CHECKSUM FRAME SALAH";
+    case FRAME_TOO_SHORT:          return "FRAME TERLALU PENDEK";
+    case FRAME_NOT_INVENTORY:      return "BUKAN NOTIFICATION INVENTORY";
+    case FRAME_PARAMETER_INVALID:  return "PARAMETER LENGTH TIDAK KONSISTEN";
+    case FRAME_EPC_LENGTH_INVALID: return "PANJANG EPC TIDAK VALID";
+    case FRAME_PC_LENGTH_MISMATCH: return "PANJANG EPC != PC";
+    case FRAME_EPC_FORMAT_INVALID: return "FORMAT EPC TIDAK VALID";
+    case FRAME_TAG_CRC_MISMATCH:   return "CRC TAG SALAH";
+  }
+
+  return "TIDAK DIKETAHUI";
+}
+
+const char* frameTypeName(uint8_t type) {
+
+  switch (type) {
+
+    case RFID_TYPE_HOST_COMMAND: return "command host";
+    case RFID_TYPE_RESPONSE:     return "response reader";
+    case RFID_TYPE_NOTIFICATION: return "notification reader";
+  }
+
+  return "unknown";
+}
+
+// Panjang EPC dari PC word EPC Gen2.
+// Bit 15..11 PC = panjang EPC dalam satuan word (16 bit).
+// Nilai 0 berarti reader tidak mengisi PC sehingga hasil
+// tidak dapat dipakai sebagai pembanding.
+
+size_t epcLengthFromPc(uint16_t pc) {
+
+  return (size_t)((pc >> 11) & 0x1F) * 2;
+}
+
+bool isValidEpcHex(const String& epc) {
+
+  if (epc.length() == 0) {
+    return false;
+  }
+
+  if ((epc.length() % 2) != 0) {
+    return false;
+  }
+
+  for (size_t i = 0; i < epc.length(); i++) {
+
+    const char c = epc[i];
+
+    const bool isHex =
+      (c >= '0' && c <= '9') ||
+      (c >= 'A' && c <= 'F');
+
+    if (!isHex) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+struct InventoryFrame {
+
+  bool parsed = false;
+
+  uint8_t rssi = 0;
+  uint16_t pc = 0;
+  size_t epcLength = 0;
+  size_t pcEpcLength = 0;
+
+  uint16_t tagCrcReceived = 0;
+  uint16_t tagCrcCalculated = 0;
+
+  String epc;
+};
+
+// Memvalidasi satu frame notification inventory. Frame hanya
+// boleh masuk ke deduplikasi dan MQTT bila hasilnya
+// FRAME_VALID. CRC tidak boleh dilemahkan untuk membuat
+// pembacaan terlihat berhasil.
+
+FrameVerdict validateInventoryFrame(
+  const uint8_t* frame,
+  size_t frameSize,
+  InventoryFrame& info
+) {
+
+  info = InventoryFrame();
+
+  if (frameSize < RFID_FRAME_OVERHEAD) {
+    return FRAME_TOO_SHORT;
+  }
+
+  if (
+    frame[1] != RFID_TYPE_NOTIFICATION ||
+    frame[2] != RFID_CMD_INVENTORY
+  ) {
+    return FRAME_NOT_INVENTORY;
+  }
+
+  const uint16_t parameterLength =
+    ((uint16_t)frame[3] << 8) | frame[4];
+
+  // PL harus konsisten dengan ukuran frame yang sudah
+  // lolos validasi checksum di parser
+
+  if (
+    (size_t)parameterLength + RFID_FRAME_OVERHEAD !=
+    frameSize
+  ) {
+    return FRAME_PARAMETER_INVALID;
+  }
+
+  // Minimal: RSSI(1) + PC(2) + EPC(2) + CRC tag(2)
+
+  const size_t minimumParameter =
+    1 + 2 + RFID_MIN_EPC_LENGTH + 2;
+
+  if (parameterLength < minimumParameter) {
+    return FRAME_PARAMETER_INVALID;
+  }
+
+  const uint8_t* parameter = &frame[5];
+
+  const size_t epcLength = (size_t)parameterLength - 5;
+
+  info.parsed = true;
+  info.rssi = parameter[0];
+  info.pc = ((uint16_t)parameter[1] << 8) | parameter[2];
+  info.epcLength = epcLength;
+  info.pcEpcLength = epcLengthFromPc(info.pc);
+
+  // CRC tag menutupi PC + EPC, dikirim 1's complement MSB first
+
+  info.tagCrcCalculated = calculateTagCrc(
+    &parameter[1],
+    2 + epcLength
+  );
+
+  info.tagCrcReceived =
+    ((uint16_t)parameter[3 + epcLength] << 8) |
+    parameter[4 + epcLength];
+
+  // EPC hanya dibangun bila panjangnya masuk akal, sisanya
+  // ditolak sebelum menyentuh memori di luar parameter.
+
+  if (
+    epcLength < RFID_MIN_EPC_LENGTH ||
+    epcLength > RFID_MAX_EPC_LENGTH ||
+    (epcLength % 2) != 0
+  ) {
+    return FRAME_EPC_LENGTH_INVALID;
+  }
+
+  info.epc = bytesToHex(&parameter[3], epcLength);
+
+  // Panjang EPC harus cocok dengan field panjang di PC.
+  // PC = 0 berarti reader tidak mengisi PC, jadi pembanding
+  // dilewati (bukan dianggap gagal).
+
+  if (
+    info.pcEpcLength >= RFID_MIN_EPC_LENGTH &&
+    info.pcEpcLength != epcLength
+  ) {
+    return FRAME_PC_LENGTH_MISMATCH;
+  }
+
+  if (!isValidEpcHex(info.epc)) {
+    return FRAME_EPC_FORMAT_INVALID;
+  }
+
+  if (info.tagCrcCalculated != info.tagCrcReceived) {
+    return FRAME_TAG_CRC_MISMATCH;
+  }
+
+  return FRAME_VALID;
+}
+
+// ==================================================
+// DUMP FRAME UNTUK DEBUG
+// ==================================================
+
+// info = nullptr untuk frame yang belum/tidak dapat dipetakan
+// sebagai notification inventory (mis. checksum frame salah).
+
+void dumpFrameReport(
+  const uint8_t* frame,
+  size_t frameSize,
+  const InventoryFrame* info,
+  FrameVerdict verdict
+) {
+
+  if (!rfidDebugFrames) {
+    return;
+  }
+
+  // Batasi laju dump agar loop tidak tersendat
+
+  static unsigned long windowStart = 0;
+  static uint16_t dumpsInWindow = 0;
+
+  const unsigned long now = millis();
+
+  if (now - windowStart >= 1000) {
+
+    windowStart = now;
+    dumpsInWindow = 0;
+  }
+
+  if (dumpsInWindow >= RFID_DEBUG_DUMP_PER_SEC) {
+    return;
+  }
+
+  dumpsInWindow++;
+
+  const uint8_t type = (frameSize > 1) ? frame[1] : 0;
+  const uint8_t command = (frameSize > 2) ? frame[2] : 0;
+
+  const uint16_t parameterLength = (frameSize > 4)
+    ? (((uint16_t)frame[3] << 8) | frame[4])
+    : 0;
+
+  uint8_t frameCrcReceived = 0;
+  uint8_t frameCrcCalculated = 0;
+
+  if (frameSize >= RFID_FRAME_OVERHEAD) {
+
+    frameCrcReceived = frame[frameSize - 2];
+
+    frameCrcCalculated = calculateFrameCRC(
+      frame,
+      1,
+      frameSize - 2
+    );
+  }
+
+  Serial.println();
+  Serial.println("========== RFID RAW FRAME ==========");
+
+  Serial.print("RAW                      : ");
+  Serial.println(bytesToHex(frame, frameSize));
+
+  Serial.printf(
+    "TYPE                     : %02X (%s)\n",
+    type,
+    frameTypeName(type)
+  );
+
+  Serial.printf("CMD                      : %02X\n", command);
+
+  Serial.printf(
+    "PARAMETER LENGTH         : %u\n",
+    (unsigned int)parameterLength
+  );
+
+  if (info != nullptr && info->parsed) {
+
+    Serial.printf(
+      "RSSI                     : %02X\n",
+      info->rssi
+    );
+
+    Serial.printf(
+      "PC                       : %04X\n",
+      (unsigned int)info->pc
+    );
+
+    Serial.printf(
+      "EPC LENGTH (PC)          : %u byte\n",
+      (unsigned int)info->pcEpcLength
+    );
+
+    Serial.printf(
+      "EPC LENGTH (FRAME)       : %u byte\n",
+      (unsigned int)info->epcLength
+    );
+
+    Serial.print("EPC                      : ");
+
+    if (info->epc.length() > 0) {
+      Serial.println(info->epc);
+    } else {
+      Serial.println("-");
+    }
+
+    Serial.printf(
+      "TAG CRC RECEIVED         : %04X\n",
+      (unsigned int)info->tagCrcReceived
+    );
+
+    Serial.printf(
+      "TAG CRC CALCULATED       : %04X\n",
+      (unsigned int)info->tagCrcCalculated
+    );
+
+  } else {
+
+    Serial.println("RSSI                     : -");
+    Serial.println("PC                       : -");
+    Serial.println("EPC LENGTH (PC)          : -");
+    Serial.println("EPC LENGTH (FRAME)       : -");
+    Serial.println("EPC                      : -");
+    Serial.println("TAG CRC RECEIVED         : -");
+    Serial.println("TAG CRC CALCULATED       : -");
+  }
+
+  Serial.printf(
+    "FRAME CHECKSUM RECEIVED  : %02X\n",
+    frameCrcReceived
+  );
+
+  Serial.printf(
+    "FRAME CHECKSUM CALCULATED: %02X\n",
+    frameCrcCalculated
+  );
+
+  Serial.printf(
+    "VALIDATION               : %s\n",
+    verdictName(verdict)
+  );
+
+  Serial.println("====================================");
 }
 
 // ==================================================
@@ -383,15 +959,16 @@ void updateLCD() {
     case 6:
 
       lcd.setCursor(0, 0);
-      lcd.print("HTTP RESPONSE");
+      lcd.print("MQTT BROKER");
 
       lcd.setCursor(0, 1);
 
-      if (lastHTTPCode > 0) {
-        lcd.print("CODE: ");
-        lcd.print(lastHTTPCode);
+      if (WiFi.status() != WL_CONNECTED) {
+        lcd.print("WIFI OFFLINE");
+      } else if (mqtt.connected()) {
+        lcd.print("CONNECTED");
       } else {
-        lcd.print("NO RESPONSE");
+        lcd.print("DISCONNECTED");
       }
 
       break;
@@ -422,126 +999,292 @@ void updateLCD() {
 }
 
 // ==================================================
-// KIRIM DATA RFID KE SERVER
+// IDENTITAS PERANGKAT DAN TOPIK MQTT
 // ==================================================
 
-void sendRFIDToServer(
+String normalizeTopicBase(const String& base) {
+
+  String result = base;
+  result.trim();
+
+  while (result.startsWith("/")) {
+    result.remove(0, 1);
+  }
+
+  while (result.endsWith("/")) {
+    result.remove(result.length() - 1);
+  }
+
+  if (result.length() == 0) {
+    result = CONFIG_DEFAULT_TOPIC_BASE;
+  }
+
+  return result;
+}
+
+void buildDeviceIdentity() {
+
+  String mac = WiFi.macAddress();
+  mac.replace(":", "");
+  mac.toUpperCase();
+
+  if (mac.length() >= 6) {
+    deviceId = "esp32-" + mac.substring(mac.length() - 6);
+  } else {
+    deviceId = "esp32-devkit";
+  }
+
+  const String base = normalizeTopicBase(config.topicBase);
+
+  telemetryTopic = base + "/" + deviceId + "/telemetry";
+  statusTopic = base + "/" + deviceId + "/status";
+  commandTopic = base + "/" + deviceId + "/cmd";
+
+  Serial.printf("[MQTT] Device   : %s\n", deviceId.c_str());
+  Serial.printf("[MQTT] Telemetry: %s\n", telemetryTopic.c_str());
+  Serial.printf("[MQTT] Command  : %s\n", commandTopic.c_str());
+}
+
+// ==================================================
+// KIRIM DATA RFID KE BROKER MQTT
+// ==================================================
+
+bool publishTelemetry(
   String epc,
   String rssi,
   String pc,
   String rawFrame,
-  const char* event = "heartbeat"
+  const char* event
 ) {
 
   if (WiFi.status() != WL_CONNECTED) {
 
-    Serial.println("[HTTP] WiFi tidak terhubung");
+    Serial.println("[MQTT] WiFi tidak terhubung");
 
     serverStatus = "WIFI OFFLINE";
 
-    return;
+    return false;
   }
 
-  if (config.serverUrl.length() == 0) {
+  if (!mqtt.connected()) {
 
-    Serial.println("[HTTP] URL server belum diatur");
+    static unsigned long lastOfflineLog = 0;
 
-    serverStatus = "NO SERVER URL";
+    if (millis() - lastOfflineLog >= 2000) {
 
-    return;
-  }
+      lastOfflineLog = millis();
 
-  HTTPClient http;
-
-  http.begin(config.serverUrl);
-
-  http.addHeader(
-    "Content-Type",
-    "application/json"
-  );
-
-  http.setTimeout(3000);
-
-  String json = "{";
-
-  json += "\"device\":\"ESP32-DEVKIT-V1\",";
-  json += "\"status\":\"online\",";
-  json += "\"counter\":" + String(counter) + ",";
-  json += "\"rfid\":\"" + epc + "\",";
-  json += "\"rssi\":\"" + rssi + "\",";
-  json += "\"pc\":\"" + pc + "\",";
-  json += "\"raw\":\"" + rawFrame + "\",";
-
-  json += "\"event\":\"";
-  json += event;
-  json += "\",";
-
-  json += "\"scan\":\"";
-  json += (serverScanMode == SCAN_MULTI)
-    ? "multi"
-    : "idle";
-  json += "\",";
-
-  json += "\"cmdSeq\":";
-  json += String((unsigned long)serverCommandSeq);
-
-  json += "}";
-
-  Serial.println();
-  Serial.println("[HTTP] Mengirim data:");
-  Serial.println(json);
-
-  serverStatus = "SENDING";
-
-  int httpCode = http.POST(json);
-
-  if (httpCode > 0) {
-
-    lastHTTPCode = httpCode;
-
-    Serial.printf(
-      "[HTTP] Response: %d\n",
-      httpCode
-    );
-
-    Serial.println(http.getString());
-
-    if (httpCode >= 200 && httpCode < 300) {
-      serverStatus = "SEND SUCCESS";
-    } else {
-      serverStatus = "HTTP ERROR";
+      Serial.println("[MQTT] Broker belum terhubung, data ditahan");
     }
 
-  } else {
+    serverStatus = "BROKER OFFLINE";
 
-    lastHTTPCode = 0;
-
-    serverStatus = "SERVER ERROR";
-
-    Serial.print("[HTTP] Gagal: ");
-
-    Serial.println(
-      http.errorToString(httpCode)
-    );
-
+    return false;
   }
 
-  http.end();
+  JsonDocument doc;
+
+  doc["device"] = "ESP32-DEVKIT-V1";
+  doc["deviceId"] = deviceId;
+  doc["status"] = "online";
+  doc["counter"] = counter;
+  doc["rfid"] = epc;
+  doc["rssi"] = rssi;
+  doc["pc"] = pc;
+  doc["raw"] = rawFrame;
+  doc["event"] = event;
+
+  doc["scan"] = (serverScanMode == SCAN_MULTI)
+    ? "multi"
+    : "idle";
+
+  doc["cmdSeq"] = (unsigned long)serverCommandSeq;
+  doc["uptime"] = (unsigned long)(millis() / 1000);
+
+  char payload[MQTT_PAYLOAD_SIZE];
+
+  const size_t length = serializeJson(
+    doc,
+    payload,
+    sizeof(payload)
+  );
+
+  if (length == 0) {
+
+    Serial.println("[MQTT] Gagal membuat payload JSON");
+
+    serverStatus = "PAYLOAD ERROR";
+
+    return false;
+  }
+
+  // PubSubClient hanya mengirim QoS 0. Keandalan dijaga di
+  // level aplikasi: heartbeat berkala mengirim ulang status
+  // penuh, dan perintah server dikirim retained.
+
+  const bool published = mqtt.publish(
+    telemetryTopic.c_str(),
+    (const uint8_t*)payload,
+    length,
+    false
+  );
+
+  if (!published) {
+
+    Serial.printf(
+      "[MQTT] Publish gagal (%u byte)\n",
+      (unsigned int)length
+    );
+
+    serverStatus = "PUBLISH FAILED";
+
+    return false;
+  }
+
+  serverStatus = "MQTT SENT";
+
+  Serial.printf(
+    "[MQTT] Event '%s' terkirim (%u byte)\n",
+    event,
+    (unsigned int)length
+  );
+
+  return true;
 }
 
 // ==================================================
-// URL PERINTAH SERVER
+// KONEKSI BROKER MQTT
 // ==================================================
 
-String buildCommandUrl() {
+void mqttSetup() {
 
-  String base = config.serverUrl;
+  mqtt.setServer(config.mqttHost.c_str(), config.mqttPort);
 
-  while (base.endsWith("/")) {
-    base.remove(base.length() - 1);
+  mqtt.setBufferSize(MQTT_BUFFER_SIZE);
+  mqtt.setKeepAlive(MQTT_KEEP_ALIVE_SEC);
+  mqtt.setSocketTimeout(MQTT_SOCKET_TIMEOUT_SEC);
+  mqtt.setCallback(onMqttMessage);
+}
+
+bool mqttConnect() {
+
+  if (WiFi.status() != WL_CONNECTED) {
+    return false;
   }
 
-  return base + "/command";
+  if (config.mqttHost.length() == 0) {
+
+    serverStatus = "NO BROKER";
+
+    return false;
+  }
+
+  Serial.printf(
+    "[MQTT] Menghubungkan ke %s:%u sebagai %s\n",
+    config.mqttHost.c_str(),
+    (unsigned int)config.mqttPort,
+    deviceId.c_str()
+  );
+
+  bool connected = false;
+
+  // Last Will: broker menandai perangkat offline bila
+  // koneksi putus tanpa DISCONNECT yang rapi.
+
+  if (config.mqttUser.length() > 0) {
+
+    connected = mqtt.connect(
+      deviceId.c_str(),
+      config.mqttUser.c_str(),
+      config.mqttPassword.c_str(),
+      statusTopic.c_str(),
+      1,
+      true,
+      "offline"
+    );
+
+  } else {
+
+    connected = mqtt.connect(
+      deviceId.c_str(),
+      statusTopic.c_str(),
+      1,
+      true,
+      "offline"
+    );
+  }
+
+  if (!connected) {
+
+    serverStatus = "BROKER OFFLINE";
+
+    Serial.printf(
+      "[MQTT] Gagal terhubung, state=%d\n",
+      mqtt.state()
+    );
+
+    return false;
+  }
+
+  serverStatus = "MQTT CONNECTED";
+
+  Serial.println("[MQTT] Terhubung ke broker");
+
+  mqtt.publish(statusTopic.c_str(), "online", true);
+
+  if (mqtt.subscribe(commandTopic.c_str(), 1)) {
+
+    Serial.println("[MQTT] Berlangganan topik perintah");
+
+  } else {
+
+    Serial.println("[MQTT] Gagal berlangganan topik perintah");
+  }
+
+  // Laporkan status terbaru tepat setelah terhubung
+
+  publishTelemetry("", "", "", "", "heartbeat");
+
+  return true;
+}
+
+void mqttLoop() {
+
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+
+  if (mqtt.connected()) {
+
+    mqtt.loop();
+
+    return;
+  }
+
+  if (
+    millis() - lastMqttAttempt <
+    MQTT_RETRY_INTERVAL
+  ) {
+
+    return;
+  }
+
+  lastMqttAttempt = millis();
+
+  mqttConnect();
+}
+
+void mqttDisconnect() {
+
+  if (!mqtt.connected()) {
+    return;
+  }
+
+  mqtt.publish(statusTopic.c_str(), "offline", true);
+
+  mqtt.disconnect();
+
+  Serial.println("[MQTT] Terputus dari broker");
 }
 
 // ==================================================
@@ -574,8 +1317,6 @@ void applyServerCommand(
     singlePending = false;
     singleScanActive = false;
 
-    lastScanRequest = millis();
-
     if (!alreadyMulti) {
       startMultiInventory();
     }
@@ -604,87 +1345,59 @@ void applyServerCommand(
 }
 
 // ==================================================
-// POLLING PERINTAH SERVER
+// PERINTAH DARI BROKER MQTT
 // ==================================================
 
-void pollServerCommand() {
+void onMqttMessage(
+  char* topic,
+  byte* payload,
+  unsigned int length
+) {
 
-  static bool lastPollFailed = false;
-
-  if (
-    millis() - lastCommandPoll <
-    COMMAND_POLL_INTERVAL
-  ) {
-
+  if (strcmp(topic, commandTopic.c_str()) != 0) {
     return;
   }
 
-  lastCommandPoll = millis();
+  JsonDocument doc;
 
-  if (WiFi.status() != WL_CONNECTED) {
-    return;
-  }
+  DeserializationError error = deserializeJson(
+    doc,
+    payload,
+    length
+  );
 
-  if (config.serverUrl.length() == 0) {
-    return;
-  }
-
-  HTTPClient http;
-
-  http.setConnectTimeout(2000);
-  http.setTimeout(2000);
-
-  if (!http.begin(buildCommandUrl())) {
-
-    Serial.println("[CMD] URL perintah tidak valid");
-
-    return;
-  }
-
-  int httpCode = http.GET();
-
-  if (httpCode == 200) {
-
-    JsonDocument doc;
-
-    DeserializationError error =
-      deserializeJson(doc, http.getString());
-
-    if (error) {
-
-      Serial.printf(
-        "[CMD] JSON error: %s\n",
-        error.c_str()
-      );
-
-    } else {
-
-      const char* mode = doc["mode"] | "idle";
-
-      const bool single = doc["single"] | false;
-
-      const uint32_t seq = doc["seq"] | 0;
-
-      applyServerCommand(
-        String(mode),
-        single,
-        seq
-      );
-    }
-
-    lastPollFailed = false;
-
-  } else if (!lastPollFailed) {
+  if (error) {
 
     Serial.printf(
-      "[CMD] Gagal ambil perintah (HTTP %d)\n",
-      httpCode
+      "[CMD] JSON error: %s\n",
+      error.c_str()
     );
 
-    lastPollFailed = true;
+    return;
   }
 
-  http.end();
+  const char* mode = doc["mode"] | "idle";
+  const bool single = doc["single"] | false;
+  const uint32_t seq = doc["seq"] | 0;
+
+  // Opsi debug runtime: {"debug":true} / {"debug":false}.
+  // Field ini opsional sehingga payload lama tetap berlaku.
+
+  if (doc["debug"].is<bool>()) {
+
+    rfidDebugFrames = doc["debug"].as<bool>();
+
+    Serial.printf(
+      "[DEBUG] Dump frame RFID: %s\n",
+      rfidDebugFrames ? "AKTIF" : "NONAKTIF"
+    );
+  }
+
+  applyServerCommand(
+    String(mode),
+    single,
+    seq
+  );
 }
 
 // ==================================================
@@ -701,13 +1414,7 @@ void finishSingleScan() {
 
   Serial.println("[SINGLE] Selesai tanpa tag");
 
-  sendRFIDToServer(
-    "",
-    "",
-    "",
-    "",
-    "single_done"
-  );
+  publishTelemetry("", "", "", "", "single_done");
 }
 
 // ==================================================
@@ -720,7 +1427,7 @@ void sendHeartbeat() {
     "[HEARTBEAT] Mengirim status ESP32"
   );
 
-  sendRFIDToServer("", "", "", "");
+  publishTelemetry("", "", "", "", "heartbeat");
 }
 
 // ==================================================
@@ -732,10 +1439,17 @@ void processFrame(
   size_t frameSize
 ) {
 
-  if (frameSize < 7) {
+  if (frameSize < RFID_FRAME_OVERHEAD) {
+
     Serial.println("[RFID] Frame terlalu pendek");
+
     return;
   }
+
+  // Frame yang sampai ke sini sudah lolos pemeriksaan header,
+  // end byte, dan checksum frame di parseRFIDBuffer().
+
+  lastReaderFrameTime = millis();
 
   const uint8_t type = frame[1];
   const uint8_t command = frame[2];
@@ -745,39 +1459,31 @@ void processFrame(
 
   const uint8_t* parameter = &frame[5];
 
-  // Log verbose hanya di luar mode multi, karena mode
-  // multi mengalirkan notification sangat cepat
-
-  const bool verbose = (serverScanMode != SCAN_MULTI);
-
-  if (verbose) {
-
-    Serial.println();
-    Serial.println("========== RFID FRAME ==========");
-
-    Serial.print("RAW: ");
-    Serial.println(bytesToHex(frame, frameSize));
-
-    Serial.printf("TYPE: %02X\n", type);
-    Serial.printf("CMD : %02X\n", command);
-    Serial.printf("PL  : %u\n", parameterLength);
-  }
-
   // ----------------------------------------------
-  // TIDAK ADA TAG
+  // TIDAK ADA TAG / ERROR INVENTORY (0x01 / 0xFF)
   // ----------------------------------------------
 
-  if (type == 0x01 && command == 0xFF) {
+  if (
+    type == RFID_TYPE_RESPONSE &&
+    command == RFID_CMD_ERROR
+  ) {
 
-    if (
-      parameterLength >= 1 &&
-      parameter[0] == 0x15
-    ) {
+    const uint8_t errorCode =
+      (parameterLength >= 1) ? parameter[0] : 0;
 
-      if (verbose) {
+    if (errorCode == RFID_ERROR_NO_TAG) {
+
+      static unsigned long lastNoTagLog = 0;
+
+      if (
+        rfidDebugFrames &&
+        millis() - lastNoTagLog >= 1000
+      ) {
+
+        lastNoTagLog = millis();
 
         Serial.println(
-          "[RFID] Tidak ada tag terdeteksi"
+          "[RFID] Tidak ada tag terdeteksi (0x15)"
         );
       }
 
@@ -785,78 +1491,118 @@ void processFrame(
         finishSingleScan();
       }
 
-    } else if (verbose) {
+    } else {
 
-      Serial.print("[RFID] Error reader: ");
-
-      Serial.println(
-        bytesToHex(parameter, parameterLength)
+      dumpFrameReport(
+        frame,
+        frameSize,
+        nullptr,
+        FRAME_NOT_INVENTORY
       );
-    }
 
-    if (verbose) {
-      Serial.println("===============================");
+      Serial.printf(
+        "[RFID] Error reader: 0x%02X\n",
+        errorCode
+      );
     }
 
     return;
   }
 
   // ----------------------------------------------
-  // HASIL SINGLE INVENTORY
+  // NOTIFICATION INVENTORY (0x02 / 0x22)
   // ----------------------------------------------
 
-  if (type == 0x02 && command == 0x22) {
+  if (
+    type == RFID_TYPE_NOTIFICATION &&
+    command == RFID_CMD_INVENTORY
+  ) {
 
-    // RSSI 1 byte
-    // PC 2 byte
-    // EPC variabel
-    // CRC tag 2 byte
+    InventoryFrame info;
 
-    if (parameterLength < 6) {
-
-      Serial.println(
-        "[RFID] Payload inventory terlalu pendek"
+    const FrameVerdict verdict =
+      validateInventoryFrame(
+        frame,
+        frameSize,
+        info
       );
 
-      Serial.println("================================");
+    // RAW frame dan seluruh field ditampilkan sebelum
+    // keputusan valid/tidak diambil.
+
+    dumpFrameReport(
+      frame,
+      frameSize,
+      &info,
+      verdict
+    );
+
+    if (verdict != FRAME_VALID) {
+
+      frameRejectedTotal++;
+
+      static unsigned long lastRejectLog = 0;
+
+      if (millis() - lastRejectLog >= 1000) {
+
+        lastRejectLog = millis();
+
+        Serial.printf(
+          "[RFID] Frame ditolak: %s (total %lu)\n",
+          verdictName(verdict),
+          frameRejectedTotal
+        );
+
+        if (info.parsed) {
+
+          Serial.print("[RFID] EPC ditolak : ");
+
+          if (info.epc.length() > 0) {
+            Serial.println(info.epc);
+          } else {
+            Serial.println("-");
+          }
+
+          Serial.printf(
+            "[RFID] CRC tag      : terima %04X, hitung %04X\n",
+            (unsigned int)info.tagCrcReceived,
+            (unsigned int)info.tagCrcCalculated
+          );
+
+          // Diagnosis bila modul memakai konvensi CRC berbeda:
+          // nilai ini adalah CRC-16 tanpa 1's complement.
+
+          Serial.printf(
+            "[RFID] CRC tag (alt) : %04X (tanpa complement)\n",
+            (unsigned int)(info.tagCrcCalculated ^ 0xFFFF)
+          );
+        }
+      }
 
       return;
     }
 
-    const size_t epcLength =
-      parameterLength - 5;
+    frameAcceptedTotal++;
 
-    if (
-      epcLength == 0 ||
-      epcLength > 250 ||
-      (epcLength % 2) != 0
-    ) {
+    char rssiText[3];
+    char pcText[5];
 
-      Serial.println(
-        "[RFID] Panjang EPC tidak valid"
-      );
+    snprintf(rssiText, sizeof(rssiText), "%02X", info.rssi);
+    snprintf(pcText, sizeof(pcText), "%04X", (unsigned int)info.pc);
 
-      Serial.println("================================");
+    const String rssi = String(rssiText);
+    const String pc = String(pcText);
 
-      return;
-    }
+    // EPC diambil dari field yang sudah divalidasi.
+    // Tidak ada pemotongan atau penambahan byte.
 
-    const uint8_t rssiByte = parameter[0];
+    const String epc = info.epc;
 
-    String rssi = bytesToHex(
-      &rssiByte,
-      1
-    );
+    const size_t epcLength = info.epcLength;
 
-    String pc = bytesToHex(
-      &parameter[1],
-      2
-    );
+    // Catat EPC valid untuk statistik pengujian
 
-    String epc = bytesToHex(
-      &parameter[3],
-      epcLength
-    );
+    rememberValidatedEpc(epc);
 
     String rawFrame = bytesToHex(
       frame,
@@ -947,9 +1693,9 @@ void processFrame(
 
     Serial.println("--------------------------------");
 
-    // KIRIM KE SERVER
+    // KIRIM KE SERVER (hanya EPC yang sudah lolos validasi)
 
-    sendRFIDToServer(
+    publishTelemetry(
       epc,
       rssi,
       pc,
@@ -959,35 +1705,29 @@ void processFrame(
 
     singleScanActive = false;
 
+    return;
   }
 
-  else if (type == 0x01) {
+  // ----------------------------------------------
+  // FRAME LAIN (ACK perintah, response konfigurasi)
+  // ----------------------------------------------
 
-    Serial.println(
-      "[RFID] Response / ACK dari reader"
+  dumpFrameReport(
+    frame,
+    frameSize,
+    nullptr,
+    FRAME_NOT_INVENTORY
+  );
+
+  if (serverScanMode != SCAN_MULTI) {
+
+    Serial.printf(
+      "[RFID] Frame type=%02X cmd=%02X "
+      "(bukan notification inventory)\n",
+      type,
+      command
     );
-
-    if (parameterLength > 0) {
-
-      Serial.print("DATA: ");
-
-      Serial.println(
-        bytesToHex(parameter, parameterLength)
-      );
-
-    }
-
   }
-
-  else {
-
-    Serial.println(
-      "[RFID] Frame valid, bukan hasil inventory"
-    );
-
-  }
-
-  Serial.println("================================");
 }
 
 // ==================================================
@@ -1016,88 +1756,137 @@ void removeBufferBytes(size_t count) {
 // PARSER RFID
 // ==================================================
 
+// Parser hanya menangani bingkai yang valid menurut
+// dokumentasi EL-UHF-RMT01. Setiap bingkai yang gagal
+// header/end byte/checksum dibuang dan parser melakukan
+// sinkronisasi ulang ke 0xBB berikutnya.
+
+void reportParserRejection(const char* reason) {
+
+  parserRejectedTotal++;
+
+  static unsigned long lastLog = 0;
+  static unsigned long count = 0;
+
+  count++;
+
+  if (millis() - lastLog >= 2000) {
+
+    lastLog = millis();
+
+    Serial.printf(
+      "[PARSER] %lu frame dibuang (%s)\n",
+      count,
+      reason
+    );
+
+    count = 0;
+  }
+}
+
 void parseRFIDBuffer() {
 
   while (bufferLength >= 5) {
 
-    // Cari HEADER BB
+    // Sinkronisasi ke HEADER BB
 
-    if (frameBuffer[0] != 0xBB) {
-
-      removeBufferBytes(1);
-
-      continue;
-    }
-
-    uint16_t parameterLength =
-      ((uint16_t)frameBuffer[3] << 8) |
-      frameBuffer[4];
-
-    size_t expectedLength =
-      7 + parameterLength;
-
-    if (expectedLength > BUFFER_SIZE) {
-
-      Serial.println(
-        "[PARSER] Frame terlalu panjang"
-      );
+    if (frameBuffer[0] != RFID_HEADER) {
 
       removeBufferBytes(1);
 
       continue;
     }
 
-    // Tunggu seluruh frame
+    // Byte setelah header harus tipe frame yang dikenal.
+    // Pemeriksaan ini mencegah byte 0xBB yang kebetulan ada
+    // di dalam data (mis. EPC) dianggap awal frame.
+
+    const uint8_t candidateType = frameBuffer[1];
+
+    if (
+      candidateType != RFID_TYPE_HOST_COMMAND &&
+      candidateType != RFID_TYPE_RESPONSE &&
+      candidateType != RFID_TYPE_NOTIFICATION
+    ) {
+
+      removeBufferBytes(1);
+
+      continue;
+    }
+
+    const uint16_t parameterLength =
+      ((uint16_t)frameBuffer[3] << 8) | frameBuffer[4];
+
+    // PL di luar batas wajar berarti header palsu atau noise
+
+    if (parameterLength > RFID_MAX_PARAMETER_LENGTH) {
+
+      reportParserRejection("panjang parameter di luar batas");
+
+      removeBufferBytes(1);
+
+      continue;
+    }
+
+    const size_t expectedLength =
+      RFID_FRAME_OVERHEAD + parameterLength;
+
+    // Tunggu seluruh frame terkumpul
 
     if (bufferLength < expectedLength) {
       return;
     }
 
-    size_t crcPosition =
-      expectedLength - 2;
-
-    size_t endPosition =
-      expectedLength - 1;
+    const size_t crcPosition = expectedLength - 2;
+    const size_t endPosition = expectedLength - 1;
 
     // VALIDASI END BYTE
 
-    if (frameBuffer[endPosition] != 0x7E) {
+    if (frameBuffer[endPosition] != RFID_END_BYTE) {
 
-      Serial.println(
-        "[PARSER] End byte salah"
+      dumpFrameReport(
+        frameBuffer,
+        expectedLength,
+        nullptr,
+        FRAME_BAD_END_BYTE
       );
+
+      reportParserRejection("end byte salah");
 
       removeBufferBytes(1);
 
       continue;
     }
 
-    // VALIDASI CHECKSUM
+    // VALIDASI CHECKSUM FRAME
+    // CRC = jumlah byte Type..parameter terakhir, ambil LSB
 
-    uint8_t calculatedCRC =
+    const uint8_t calculatedCRC =
       calculateFrameCRC(
         frameBuffer,
         1,
         crcPosition
       );
 
-    uint8_t receivedCRC =
-      frameBuffer[crcPosition];
+    const uint8_t receivedCRC = frameBuffer[crcPosition];
 
     if (calculatedCRC != receivedCRC) {
 
-      Serial.printf(
-        "[PARSER] CRC salah: hitung %02X, terima %02X\n",
-        calculatedCRC,
-        receivedCRC
+      dumpFrameReport(
+        frameBuffer,
+        expectedLength,
+        nullptr,
+        FRAME_BAD_FRAME_CHECKSUM
       );
+
+      reportParserRejection("checksum frame salah");
 
       removeBufferBytes(1);
 
       continue;
     }
 
-    // FRAME VALID
+    // FRAME VALID: teruskan ke pemroses
 
     processFrame(
       frameBuffer,
@@ -1111,62 +1900,292 @@ void parseRFIDBuffer() {
 // ==================================================
 // BACA UART RFID
 // ==================================================
+
+// Seluruh byte yang tersedia dikuras dulu ke frameBuffer,
+// baru di-parse. Dengan begitu proses publish MQTT atau
+// update LCD tidak memotong pembacaan satu frame di
+// tengah jalan.
+
 void readRFID() {
 
-  static unsigned long lastDebug = 0;
+  size_t drained = 0;
 
-  while (RFID.available()) {
-
-    uint8_t incomingByte = RFID.read();
-
-    // Dump byte hanya di luar mode multi (mode multi
-    // mengalirkan notification sangat cepat)
-
-    if (serverScanMode != SCAN_MULTI) {
-      Serial.printf("%02X ", incomingByte);
-    }
-
-    lastDebug = millis();
+  while (
+    RFID.available() > 0 &&
+    drained < RFID_DRAIN_LIMIT
+  ) {
 
     if (bufferLength >= BUFFER_SIZE) {
-      bufferLength = 0;
-      Serial.println("\n[PARSER] Buffer reset");
+
+      // Coba kosongkan frame yang sudah lengkap dahulu
+
+      parseRFIDBuffer();
+
+      if (bufferLength >= BUFFER_SIZE) {
+
+        Serial.println(
+          "[PARSER] Buffer penuh, data UART dibuang"
+        );
+
+        bufferLength = 0;
+      }
+    }
+
+    const int incoming = RFID.read();
+
+    if (incoming < 0) {
+      break;
+    }
+
+    const uint8_t incomingByte = (uint8_t)incoming;
+
+    if (
+      rfidDebugFrames &&
+      serverScanMode != SCAN_MULTI
+    ) {
+
+      Serial.printf("%02X ", incomingByte);
     }
 
     frameBuffer[bufferLength++] = incomingByte;
 
-    parseRFIDBuffer();
+    drained++;
   }
 
-  // Baris baru setelah data selesai diterima
   if (
-    lastDebug != 0 &&
-    millis() - lastDebug > 100
+    rfidDebugFrames &&
+    drained > 0 &&
+    RFID.available() == 0 &&
+    serverScanMode != SCAN_MULTI
   ) {
 
-    if (serverScanMode != SCAN_MULTI) {
-      Serial.println();
-    }
-
-    lastDebug = 0;
+    Serial.println();
   }
+
+  parseRFIDBuffer();
 }
 
 // ==================================================
-// PERINTAH SINGLE INVENTORY
+// KIRIM PERINTAH KE READER
+// ==================================================
+
+bool sendReaderCommand(
+  const uint8_t* command,
+  size_t length,
+  const char* label
+) {
+
+  const size_t written = RFID.write(command, length);
+
+  // flush() hanya menunggu TX selesai, bukan membuang RX
+  RFID.flush();
+
+  if (written != length) {
+
+    Serial.printf(
+      "[RFID] Gagal mengirim %s (%u/%u byte)\n",
+      label,
+      (unsigned int)written,
+      (unsigned int)length
+    );
+
+    return false;
+  }
+
+  Serial.printf(
+    "[RFID] %s dikirim: %s\n",
+    label,
+    bytesToHex(command, length).c_str()
+  );
+
+  return true;
+}
+
+// ==================================================
+// PROBE IDENTITAS MODUL (0x03)
+// ==================================================
+
+// Mengirim permintaan informasi modul dan memvalidasi
+// jawabannya dengan checksum frame. Keberhasilan probe
+// membuktikan baud rate, pemetaan pin RX/TX, dan jalur
+// UART bekerja sebelum inventory dijalankan.
+
+bool probeReaderModule() {
+
+  uint8_t response[RFID_PROBE_BUFFER];
+  size_t responseLength = 0;
+
+  // Buang sisa byte agar jawaban lama tidak terbaca
+
+  while (RFID.available() > 0) {
+    RFID.read();
+  }
+
+  if (!sendReaderCommand(
+        GET_MODULE_INFO,
+        sizeof(GET_MODULE_INFO),
+        "Get module info (0x03)"
+      )) {
+
+    return false;
+  }
+
+  const unsigned long start = millis();
+
+  while (
+    millis() - start < RFID_PROBE_TIMEOUT &&
+    responseLength < sizeof(response)
+  ) {
+
+    while (
+      RFID.available() > 0 &&
+      responseLength < sizeof(response)
+    ) {
+
+      response[responseLength++] = (uint8_t)RFID.read();
+    }
+
+    if (responseLength >= RFID_FRAME_OVERHEAD) {
+      break;
+    }
+
+    delay(2);
+  }
+
+  // Cari frame valid di dalam buffer (abaikan byte sampah)
+
+  bool found = false;
+  size_t frameStart = 0;
+  uint16_t parameterLength = 0;
+
+  for (
+    size_t offset = 0;
+    offset + RFID_FRAME_OVERHEAD <= responseLength;
+    offset++
+  ) {
+
+    if (response[offset] != RFID_HEADER) {
+      continue;
+    }
+
+    const uint8_t type = response[offset + 1];
+
+    if (
+      type != RFID_TYPE_RESPONSE &&
+      type != RFID_TYPE_NOTIFICATION
+    ) {
+      continue;
+    }
+
+    const uint16_t pl =
+      ((uint16_t)response[offset + 3] << 8) |
+      response[offset + 4];
+
+    if (pl > RFID_MAX_PARAMETER_LENGTH) {
+      continue;
+    }
+
+    const size_t frameLength =
+      RFID_FRAME_OVERHEAD + pl;
+
+    if (offset + frameLength > responseLength) {
+      continue;
+    }
+
+    if (response[offset + frameLength - 1] != RFID_END_BYTE) {
+      continue;
+    }
+
+    if (
+      calculateFrameCRC(
+        response + offset,
+        1,
+        frameLength - 2
+      ) != response[offset + frameLength - 2]
+    ) {
+      continue;
+    }
+
+    found = true;
+    frameStart = offset;
+    parameterLength = pl;
+    break;
+  }
+
+  if (!found) {
+
+    Serial.println(
+      "[RFID] PERINGATAN: modul tidak menjawab perintah 0x03"
+    );
+
+    Serial.println(
+      "[RFID] Periksa baud rate (115200 8N1), kabel TX/RX "
+      "reader, dan catu daya reader"
+    );
+
+    while (RFID.available() > 0) {
+      RFID.read();
+    }
+
+    bufferLength = 0;
+
+    return false;
+  }
+
+  Serial.printf(
+    "[RFID] Modul menjawab: type=%02X cmd=%02X PL=%u\n",
+    response[frameStart + 1],
+    response[frameStart + 2],
+    (unsigned int)parameterLength
+  );
+
+  if (
+    response[frameStart + 2] == 0x03 &&
+    parameterLength > 1
+  ) {
+
+    const uint8_t* parameter = &response[frameStart + 5];
+
+    char info[48];
+    size_t infoLength = parameterLength - 1;
+
+    if (infoLength > sizeof(info) - 1) {
+      infoLength = sizeof(info) - 1;
+    }
+
+    for (size_t i = 0; i < infoLength; i++) {
+
+      const uint8_t c = parameter[i + 1];
+
+      info[i] = (c >= 0x20 && c < 0x7F)
+        ? (char)c
+        : '.';
+    }
+
+    info[infoLength] = '\0';
+
+    Serial.printf("[RFID] Versi modul: %s\n", info);
+  }
+
+  while (RFID.available() > 0) {
+    RFID.read();
+  }
+
+  bufferLength = 0;
+
+  return true;
+}
+
+// ==================================================
+// PERINTAH INVENTORY
 // ==================================================
 
 void requestRFIDScan() {
 
-  RFID.write(
+  sendReaderCommand(
     SINGLE_INVENTORY,
-    sizeof(SINGLE_INVENTORY)
-  );
-
-  RFID.flush();
-
-  Serial.println(
-    "[RFID] Single Inventory (0x22) dikirim"
+    sizeof(SINGLE_INVENTORY),
+    "Single Inventory (0x22)"
   );
 }
 
@@ -1174,29 +2193,26 @@ void requestRFIDScan() {
 // dialirkan sendiri oleh reader sampai dihentikan 0x28
 void startMultiInventory() {
 
-  RFID.write(
+  const bool sent = sendReaderCommand(
     MULTI_INVENTORY,
-    sizeof(MULTI_INVENTORY)
+    sizeof(MULTI_INVENTORY),
+    "Multiple Inventory (0x27)"
   );
 
-  RFID.flush();
+  // Beri waktu reader mulai bekerja sebelum keep-alive
+  // berikutnya dihitung
 
-  Serial.println(
-    "[RFID] Multiple Inventory (0x27) dikirim"
-  );
+  if (sent) {
+    lastReaderFrameTime = millis();
+  }
 }
 
 void stopMultiInventory() {
 
-  RFID.write(
+  sendReaderCommand(
     STOP_MULTI_INVENTORY,
-    sizeof(STOP_MULTI_INVENTORY)
-  );
-
-  RFID.flush();
-
-  Serial.println(
-    "[RFID] Stop Multiple Inventory (0x28) dikirim"
+    sizeof(STOP_MULTI_INVENTORY),
+    "Stop Multiple Inventory (0x28)"
   );
 }
 
@@ -1307,6 +2323,12 @@ void enterScanMode() {
 
   connectWiFi(config);
 
+  // Topik MQTT bergantung pada MAC perangkat
+
+  buildDeviceIdentity();
+
+  mqttSetup();
+
   // Bersihkan sisa data UART agar tidak jadi frame palsu
 
   while (RFID.available()) {
@@ -1330,10 +2352,24 @@ void enterScanMode() {
   serverCommandSeq = 0;
   commandSynced = false;
 
-  lastScanRequest = millis();
   lastHeartbeat = millis();
   lastWiFiCheck = millis();
-  lastCommandPoll = millis();
+  lastMqttAttempt = millis();
+
+  // Reset statistik dan penanda waktu reader
+
+  lastReaderFrameTime = millis();
+  lastStatsLog = millis();
+
+  frameAcceptedTotal = 0;
+  frameRejectedTotal = 0;
+  parserRejectedTotal = 0;
+
+  epcHistoryCount = 0;
+
+  for (uint8_t i = 0; i < EPC_HISTORY_SLOTS; i++) {
+    epcHistory[i] = "";
+  }
 
   lcdPage = 0;
   lastLCDUpdate = millis() - LCD_INTERVAL;
@@ -1345,6 +2381,8 @@ void enterScanMode() {
     "(menunggu perintah server)"
   );
 
+  mqttConnect();
+
   Serial.println("[SYSTEM] ESP32 siap");
 }
 
@@ -1355,6 +2393,10 @@ void enterScanMode() {
 void enterConfigMode() {
 
   Serial.println("[MODE] Masuk mode KONFIGURASI");
+
+  // Lepas broker agar dashboard melihat perangkat offline
+
+  mqttDisconnect();
 
   currentMode = MODE_CONFIG;
 
@@ -1502,14 +2544,28 @@ void setup() {
 
   // UART2 RFID
 
+  // Buffer RX harus diperbesar sebelum begin()
+
+  RFID.setRxBufferSize(RFID_UART_RX_BUFFER);
+
   RFID.begin(
-    115200,
+    RFID_BAUD,
     SERIAL_8N1,
     RFID_RX,
     RFID_TX
   );
 
-  readerReady = true;
+  // Verifikasi jalur UART sebelum inventory dijalankan
+
+  readerReady = probeReaderModule();
+
+  Serial.printf(
+    "[RFID] Jalur UART: %s (RX=GPIO%d, TX=GPIO%d, %u baud)\n",
+    readerReady ? "OK" : "BELUM TERVERIFIKASI",
+    RFID_RX,
+    RFID_TX,
+    (unsigned int)RFID_BAUD
+  );
 
   // KONFIGURASI TERSIMPAN
 
@@ -1581,29 +2637,29 @@ void loop() {
 
     lastHeartbeat = millis();
 
-    if (WiFi.status() == WL_CONNECTED) {
+    if (WiFi.status() == WL_CONNECTED && mqtt.connected()) {
       sendHeartbeat();
     }
   }
 
-  // 4. PERINTAH DARI SERVER
+  // 4. KONEKSI MQTT + PERINTAH DARI BROKER
 
-  pollServerCommand();
+  mqttLoop();
 
   // 5. SCAN RFID SESUAI PERINTAH SERVER
 
   if (serverScanMode == SCAN_MULTI) {
 
-    // Reader sudah mengalirkan notification sendiri.
-    // Kirim ulang 0x27 berkala agar inventory tetap jalan
-    // setelah CNT habis.
+    // Reader mengalirkan notification sendiri. Perintah 0x27
+    // hanya dikirim ulang bila reader sudah benar-benar
+    // diam selama MULTI_REFRESH_INTERVAL (mis. setelah CNT
+    // habis). Dengan begitu perintah tidak dikirim di
+    // tengah aliran notification yang belum selesai.
 
     if (
-      millis() - lastScanRequest >=
+      millis() - lastReaderFrameTime >=
       MULTI_REFRESH_INTERVAL
     ) {
-
-      lastScanRequest = millis();
 
       startMultiInventory();
     }
@@ -1620,7 +2676,27 @@ void loop() {
     requestRFIDScan();
   }
 
-  // 6. BATAS WAKTU SINGLE SCAN
+  // 6. RINGKASAN STATISTIK RFID (SERIAL)
+
+  if (
+    millis() - lastStatsLog >=
+    RFID_STATS_INTERVAL
+  ) {
+
+    lastStatsLog = millis();
+
+    Serial.printf(
+      "[STATS] frame_valid=%lu frame_ditolak=%lu "
+      "parser_ditolak=%lu tag_unik=%u tag_terkirim=%lu\n",
+      frameAcceptedTotal,
+      frameRejectedTotal,
+      parserRejectedTotal,
+      (unsigned int)epcHistoryCount,
+      counter
+    );
+  }
+
+  // 7. BATAS WAKTU SINGLE SCAN
 
   if (
     singleScanActive &&
@@ -1631,11 +2707,11 @@ void loop() {
     finishSingleScan();
   }
 
-  // 7. CEK WIFI
+  // 8. CEK WIFI
 
   checkWiFi();
 
-  // 8. TOMBOL SETUP (TAHAN 3 DETIK)
+  // 9. TOMBOL SETUP (TAHAN 3 DETIK)
 
   checkSetupButton();
 }

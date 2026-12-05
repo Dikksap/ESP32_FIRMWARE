@@ -1,0 +1,6 @@
+- Configuration values are kept out of hard-coded globals by defining them in `app_config.h` (`CONFIG_MAX_SSID`, `CONFIG_MAX_PASSWORD`, `CONFIG_MAX_URL`) and loading/saving through the `ConfigStore` namespace API.
+- RFID reader commands are expressed as static `const uint8_t[]` frame arrays (e.g. `SINGLE_INVENTORY`, `MULTI_INVENTORY`, `STOP_MULTI_INVENTORY`) rather than inline byte literals at call sites.
+- Non-blocking timing throughout the ESP32 loop uses `millis()` comparisons against named interval constants (`COMMAND_POLL_INTERVAL`, `HEARTBEAT_INTERVAL`, `LCD_INTERVAL`, etc.) instead of `delay()`.
+- HTTP communication uses `HTTPClient` with explicit timeouts (`setConnectTimeout`, `setTimeout`) and manual `http.begin(...)` / `http.end()` pairing per request.
+- JSON payloads are hand-built with `String +=` concatenation on the ESP32 side and parsed with ArduinoJson's `deserializeJson(JsonDocument, ...)` with default fallbacks via the `|` operator.
+- Duplicate suppression is implemented as a fixed-size ring buffer with a timestamp slot array (`epcFilterTag`/`epcFilterTime` with `EPC_FILTER_SLOTS` and `EPC_DUPLICATE_TTL`) rather than dynamic containers.

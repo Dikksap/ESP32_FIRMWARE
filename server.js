@@ -1,17 +1,40 @@
 
 const http = require("http");
+const net = require("net");
 
-const PORT = 3000;
+const { Aedes } = require("aedes");
+const mqtt = require("mqtt");
+
+// Port bisa dioverride lewat env supaya mudah diuji atau
+// dijalankan berdampingan dengan instans lain.
+const PORT = Number(process.env.PORT) || 3000;
+
+// Broker MQTT tertanam di proses yang sama dengan dashboard.
+// ESP32 cukup mengarah ke IP komputer ini, port 1883.
+const MQTT_PORT = Number(process.env.MQTT_PORT) || 1883;
+const TOPIC_BASE = "rsv/rfid";
+
 const OFFLINE_TIMEOUT = 15000;
 const MAX_BODY_SIZE = 10000;
 const MAX_ACTIVITIES = 20;
-const SERVER_DEDUPE_MS = 3000;
+const SERVER_DEDUPE_MS = 10000;
+const MAX_TRACKED_TAGS = 300;
+const SSE_PING_MS = 20000;
 
 let latestData = null;
 let totalPackets = 0;
 let totalReads = 0;
+let duplicateReads = 0;
 let activities = [];
 let lastActivityAt = 0;
+
+// INDEKS TAG UNIK (EPC -> statistik)
+// Memakai Map supaya dedupe tidak hanya membandingkan
+// entri terakhir: pola A-B-A-B tetap terdeteksi.
+
+let tagIndex = new Map();
+let duplicateLogCount = 0;
+let lastDuplicateLogAt = 0;
 
 // KONTROL SCAN DARI DASHBOARD
 
@@ -20,6 +43,18 @@ let singlePending = false;     // trigger single scan sekali jalan
 let commandSeq = 0;            // bertambah setiap perintah dashboard
 let commandUpdatedAt = null;
 let lastCommandResult = "";
+
+// STATE MQTT
+
+let bridgeClient = null;           // klien MQTT milik server ini
+let brokerServer = null;           // listener TCP broker MQTT
+
+let deviceId = null;               // perangkat terakhir yang mengirim data
+let deviceStatus = "offline";      // dari topik status (termasuk LWT)
+let deviceAddress = "";            // IP perangkat dari koneksi MQTT
+
+const deviceAddresses = new Map(); // clientId -> remoteAddress
+const sseClients = new Set();      // klien dashboard EventSource
 
 const dashboard = `
 <!DOCTYPE html>
@@ -173,7 +208,7 @@ const dashboard = `
 
 <header>
   <h2>RSV RFID Monitor</h2>
-  <div>ESP32 UHF RFID Monitoring</div>
+  <div>ESP32 UHF RFID Monitoring - realtime MQTT</div>
 </header>
 
 <main>
@@ -196,10 +231,24 @@ const dashboard = `
     </div>
 
     <div class="card">
+      Tag Unik
+      <div class="number" id="uniqueTagCount">0</div>
+    </div>
+
+    <div class="card">
+      EPC Duplikat
+      <div class="number" id="duplicateReads">0</div>
+    </div>
+
+    <div class="card">
       IP ESP32
       <div class="number" id="deviceIp">-</div>
     </div>
 
+  </div>
+
+  <div class="controls">
+    <button class="danger" onclick="resetStats()">Reset Statistik</button>
   </div>
 
   <section>
@@ -246,6 +295,14 @@ const dashboard = `
     </div>
 
     <div class="info">
+      Device ID: <span id="deviceId">-</span>
+    </div>
+
+    <div class="info">
+      Broker MQTT: <span id="brokerStatus">-</span>
+    </div>
+
+    <div class="info">
       Counter: <span id="counter">-</span>
     </div>
 
@@ -256,6 +313,28 @@ const dashboard = `
     <div class="info">
       Terakhir Terhubung: <span id="lastSeen">-</span>
     </div>
+  </section>
+
+  <section>
+    <h3>Daftar Tag Unik</h3>
+
+    <table>
+      <thead>
+        <tr>
+          <th>No</th>
+          <th>EPC</th>
+          <th>Terbaca</th>
+          <th>RSSI</th>
+          <th>Terakhir</th>
+        </tr>
+      </thead>
+
+      <tbody id="uniqueTags">
+        <tr>
+          <td colspan="5">Belum ada tag</td>
+        </tr>
+      </tbody>
+    </table>
   </section>
 
   <section>
@@ -296,7 +375,20 @@ async function updateDashboard() {
       throw new Error("Gagal mengambil data");
     }
 
-    const data = await response.json();
+    renderDashboard(await response.json());
+
+  } catch (error) {
+    console.error("Dashboard error:", error);
+  }
+}
+
+// Snapshot yang sama dipakai endpoint /api/data dan push SSE,
+// jadi tampilan tidak pernah berbeda antar kanal.
+function renderDashboard(data) {
+
+  // Jaga dashboard tetap hidup bila snapshot cacat
+
+  try {
 
     const status = document.getElementById("status");
 
@@ -314,8 +406,22 @@ async function updateDashboard() {
     document.getElementById("deviceIp").textContent =
       data.ip || "-";
 
+    document.getElementById("uniqueTagCount").textContent =
+      data.uniqueTagCount ?? 0;
+
+    document.getElementById("duplicateReads").textContent =
+      data.duplicateReads ?? 0;
+
     document.getElementById("deviceName").textContent =
       data.device || "-";
+
+    document.getElementById("deviceId").textContent =
+      data.deviceId || "-";
+
+    document.getElementById("brokerStatus").textContent =
+      data.brokerConnected
+        ? "Connected (" + data.brokerPort + ")"
+        : "Disconnected";
 
     document.getElementById("counter").textContent =
       data.counter ?? "-";
@@ -360,6 +466,42 @@ async function updateDashboard() {
         ? new Date(data.rfidLastSeen).toLocaleString("id-ID")
         : "-";
 
+    const uniqueBody = document.getElementById("uniqueTags");
+    uniqueBody.replaceChildren();
+
+    const tagList = data.tags || [];
+
+    if (tagList.length === 0) {
+      const row = document.createElement("tr");
+      const cell = document.createElement("td");
+
+      cell.colSpan = 5;
+      cell.textContent = "Belum ada tag";
+
+      row.appendChild(cell);
+      uniqueBody.appendChild(row);
+    } else {
+      tagList.forEach((item, index) => {
+        const row = document.createElement("tr");
+
+        const values = [
+          index + 1,
+          item.rfid,
+          item.count,
+          item.rssi || "-",
+          new Date(item.lastSeen).toLocaleString("id-ID")
+        ];
+
+        values.forEach(value => {
+          const cell = document.createElement("td");
+          cell.textContent = value;
+          row.appendChild(cell);
+        });
+
+        uniqueBody.appendChild(row);
+      });
+    }
+
     const tbody = document.getElementById("activities");
     tbody.replaceChildren();
 
@@ -395,8 +537,27 @@ async function updateDashboard() {
     });
 
   } catch (error) {
-    console.error("Dashboard error:", error);
+    console.error("Dashboard render error:", error);
   }
+}
+
+// EventSource: server mendorong snapshot setiap ada data MQTT
+// baru, jadi halaman tidak perlu polling tiap detik.
+function connectEvents() {
+  const source = new EventSource("/api/events");
+
+  source.onmessage = event => {
+    try {
+      renderDashboard(JSON.parse(event.data));
+    } catch (error) {
+      console.error("SSE parse error:", error);
+    }
+  };
+
+  source.onerror = () => {
+    // EventSource menyambung ulang otomatis; jaga data tetap segar
+    updateDashboard();
+  };
 }
 
 async function sendCommand(mode) {
@@ -423,8 +584,29 @@ async function sendCommand(mode) {
   }
 }
 
+async function resetStats() {
+
+  if (!confirm("Hapus semua statistik pembacaan RFID?")) return;
+
+  try {
+    const response = await fetch("/api/reset", {
+      method: "POST"
+    });
+
+    const result = await response.json();
+
+    document.getElementById("commandInfo").textContent =
+      result.message || "-";
+
+    updateDashboard();
+
+  } catch (error) {
+    console.error("Reset error:", error);
+  }
+}
+
 updateDashboard();
-setInterval(updateDashboard, 1000);
+connectEvents();
 </script>
 
 </body>
@@ -550,13 +732,21 @@ function readJsonBody(req, res, onBody) {
 }
 
 // ==================================================
-// TERIMA DATA ESP32
+// TERIMA DATA ESP32 (via MQTT)
 // ==================================================
 
-function handleEsp32Payload(data, ip, res) {
+function handleEsp32Payload(data, ip) {
 
   const now = new Date().toISOString();
 
+  if (
+    typeof data.deviceId === "string" &&
+    data.deviceId.trim().length > 0
+  ) {
+    deviceId = data.deviceId.trim();
+  }
+
+  // EPC dipakai apa adanya, persis seperti yang dikirim perangkat.
   const rfid = typeof data.rfid === "string"
     ? data.rfid.trim().toUpperCase()
     : "";
@@ -607,25 +797,80 @@ function handleEsp32Payload(data, ip, res) {
 
   if (rfid) {
 
-    // PENGAMAN: EPC sama dalam jendela singkat diabaikan
+    const nowMs = Date.now();
+    const known = tagIndex.get(rfid) || null;
+
+    // PENGAMAN: EPC yang sama di dalam jendela waktu diabaikan.
+    // Dicek per EPC (bukan hanya entri terakhir), sehingga pola
+    // A-B-A-B dari beberapa tag tidak lolos dedupe.
     const isDuplicate =
-      activities.length > 0 &&
-      activities[0].rfid === rfid &&
-      Date.now() - lastActivityAt < SERVER_DEDUPE_MS;
+      known !== null &&
+      nowMs - known.lastSeenMs < SERVER_DEDUPE_MS;
+
+    if (known) {
+
+      known.lastSeen = now;
+      known.lastSeenMs = nowMs;
+
+      if (data.rssi) known.rssi = data.rssi;
+      if (data.pc) known.pc = data.pc;
+    }
 
     if (isDuplicate) {
 
-      console.log(
-        "[RFID DUPLIKAT]",
-        rfid,
-        "diabaikan"
-      );
+      duplicateReads++;
+      duplicateLogCount++;
+
+      if (nowMs - lastDuplicateLogAt >= 5000) {
+
+        lastDuplicateLogAt = nowMs;
+
+        console.log(
+          "[RFID DUPLIKAT]",
+          duplicateLogCount,
+          "frame diabaikan (epc=" + rfid + ")"
+        );
+
+        duplicateLogCount = 0;
+      }
 
     } else {
 
       totalReads++;
+      lastActivityAt = nowMs;
 
-      lastActivityAt = Date.now();
+      if (known) {
+
+        known.count++;
+
+      } else {
+
+        tagIndex.set(rfid, {
+          rfid,
+          count: 1,
+          rssi: data.rssi || "",
+          pc: data.pc || "",
+          firstSeen: now,
+          lastSeen: now,
+          lastSeenMs: nowMs
+        });
+
+        if (tagIndex.size > MAX_TRACKED_TAGS) {
+
+          let oldestKey = null;
+          let oldestTime = Infinity;
+
+          for (const [key, value] of tagIndex) {
+
+            if (value.lastSeenMs < oldestTime) {
+              oldestTime = value.lastSeenMs;
+              oldestKey = key;
+            }
+          }
+
+          if (oldestKey !== null) tagIndex.delete(oldestKey);
+        }
+      }
 
       activities.unshift({
         rfid,
@@ -673,47 +918,313 @@ function handleEsp32Payload(data, ip, res) {
     console.log("[SINGLE]", lastCommandResult);
   }
 
-  sendJson(res, 200, {
-    success: true,
+  // Tanpa HTTP response: semua klien dashboard menerima
+  // snapshot terbaru lewat SSE.
+  broadcastSnapshot();
+}
 
-    message: rfid
-      ? "Data RFID berhasil diterima"
-      : "Data ESP32 berhasil diterima",
+// ==================================================
+// SNAPSHOT + PUSH SSE
+// ==================================================
 
-    event,
-    scan: scanMode,
-    seq: commandSeq,
+function buildSnapshot() {
 
-    rfid_received: Boolean(rfid)
+  const online =
+    deviceStatus === "online" &&
+    latestData !== null &&
+    Date.now() - new Date(latestData.lastSeen).getTime()
+      < OFFLINE_TIMEOUT;
+
+  return {
+    online,
+
+    device: latestData?.device || null,
+    deviceId,
+    counter: latestData?.counter ?? null,
+    ip: latestData?.ip || null,
+    lastSeen: latestData?.lastSeen || null,
+
+    rfid: latestData?.rfid || "",
+    rssi: latestData?.rssi || "",
+    pc: latestData?.pc || "",
+    raw: latestData?.raw || "",
+    rfidLastSeen: latestData?.rfidLastSeen || null,
+
+    scanMode,
+    singlePending,
+    commandSeq,
+    commandUpdatedAt,
+    lastCommandResult,
+
+    deviceScanMode: latestData?.scan || null,
+    deviceCmdSeq: latestData?.cmdSeq ?? null,
+
+    brokerConnected: bridgeClient !== null && bridgeClient.connected,
+    brokerPort: MQTT_PORT,
+
+    totalPackets,
+    totalReads,
+    duplicateReads,
+    dedupeWindowMs: SERVER_DEDUPE_MS,
+
+    uniqueTagCount: tagIndex.size,
+
+    tags: Array.from(tagIndex.values())
+      .sort((a, b) => b.lastSeenMs - a.lastSeenMs),
+
+    activities
+  };
+}
+
+// Setiap perubahan state langsung didorong ke browser.
+function broadcastSnapshot() {
+
+  if (sseClients.size === 0) {
+    return;
+  }
+
+  const frame =
+    "data: " + JSON.stringify(buildSnapshot()) + "\n\n";
+
+  for (const client of sseClients) {
+
+    try {
+      client.write(frame);
+    } catch (error) {
+      sseClients.delete(client);
+    }
+  }
+}
+
+// ==================================================
+// PERINTAH MQTT KE PERANGKAT
+// ==================================================
+
+function publishCommand() {
+
+  if (!bridgeClient || !bridgeClient.connected) {
+
+    console.warn("[MQTT] Bridge belum siap, perintah belum terkirim");
+
+    return false;
+  }
+
+  if (!deviceId) {
+
+    console.warn("[MQTT] Belum ada perangkat, perintah belum terkirim");
+
+    return false;
+  }
+
+  const topic = TOPIC_BASE + "/" + deviceId + "/cmd";
+
+  const payload = JSON.stringify({
+    mode: scanMode,
+    single: singlePending,
+    seq: commandSeq
+  });
+
+  // Retained: perangkat yang baru tersambung langsung
+  // menerima mode terakhir; seq membuatnya idempoten.
+  bridgeClient.publish(topic, payload, {
+    qos: 1,
+    retain: true
+  });
+
+  console.log("[MQTT] Perintah terkirim:", topic, payload);
+
+  return true;
+}
+
+// ==================================================
+// TERIMA PESAN DARI TOPIK PERANGKAT
+// ==================================================
+
+function handleMqttTelemetry(device, payload) {
+
+  let data;
+
+  try {
+
+    data = JSON.parse(payload);
+
+  } catch (error) {
+
+    console.error("[MQTT] Payload JSON tidak valid:", error.message);
+
+    return;
+  }
+
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    return;
+  }
+
+  data.deviceId = device;
+
+  // Alamat klien hanya diketahui broker, bukan payload.
+  const address = deviceAddresses.get(device) || "";
+
+  handleEsp32Payload(
+    data,
+    address.replace("::ffff:", "")
+  );
+}
+
+function handleMqttStatus(device, payload) {
+
+  const status = payload.trim().toLowerCase();
+
+  deviceStatus = status === "online" ? "online" : "offline";
+
+  console.log("[MQTT] Status", device, "=" + deviceStatus);
+
+  broadcastSnapshot();
+}
+
+// ==================================================
+// BROKER MQTT TERTANAM
+// ==================================================
+
+async function startMqttBroker() {
+
+  // Aedes 1.x: broker harus dibuat lewat factory async,
+  // karena persistence dan emitter disiapkan di dalamnya.
+  const broker = await Aedes.createBroker();
+
+  brokerServer = net.createServer(broker.handle);
+
+  brokerServer.listen(MQTT_PORT, "0.0.0.0", () => {
+
+    console.log("[MQTT] Broker aktif di port", MQTT_PORT);
+  });
+
+  brokerServer.on("error", error => {
+
+    console.error("[MQTT] Broker error:", error.message);
+  });
+
+  // IP perangkat hanya terlihat dari koneksi TCP yang masuk.
+  broker.on("client", client => {
+
+    const address = client.conn && client.conn.remoteAddress
+      ? client.conn.remoteAddress
+      : "";
+
+    deviceAddresses.set(client.id, address);
+
+    console.log("[MQTT] Klien masuk:", client.id, address);
+  });
+
+  broker.on("clientDisconnect", client => {
+
+    deviceAddresses.delete(client.id);
+
+    console.log("[MQTT] Klien keluar:", client.id);
+  });
+}
+
+// ==================================================
+// JEMBATAN MQTT -> STATE DASHBOARD
+// ==================================================
+
+function startMqttBridge() {
+
+  bridgeClient = mqtt.connect(
+    "mqtt://127.0.0.1:" + MQTT_PORT,
+    {
+      clientId: "rsv-server-bridge",
+      clean: true,
+      keepalive: 30,
+      reconnectPeriod: 2000
+    }
+  );
+
+  bridgeClient.on("connect", () => {
+
+    console.log("[MQTT] Bridge terhubung ke broker lokal");
+
+    bridgeClient.subscribe(
+      [
+        TOPIC_BASE + "/+/telemetry",
+        TOPIC_BASE + "/+/status"
+      ],
+      { qos: 1 },
+      error => {
+
+        if (error) {
+
+          console.error("[MQTT] Gagal subscribe:", error.message);
+
+          return;
+        }
+
+        console.log("[MQTT] Berlangganan telemetry dan status");
+      }
+    );
+
+    broadcastSnapshot();
+  });
+
+  bridgeClient.on("message", (topic, buffer) => {
+
+    const segments = topic.split("/");
+
+    const kind = segments.pop();
+    const device = segments.pop();
+
+    if (!device || !kind) {
+      return;
+    }
+
+    const text = buffer.toString("utf8");
+
+    if (kind === "telemetry") {
+
+      handleMqttTelemetry(device, text);
+
+    } else if (kind === "status") {
+
+      handleMqttStatus(device, text);
+    }
+  });
+
+  bridgeClient.on("error", error => {
+
+    console.error("[MQTT] Bridge error:", error.message);
+  });
+
+  bridgeClient.on("offline", () => {
+
+    console.warn("[MQTT] Bridge offline");
   });
 }
 
 const server = http.createServer((req, res) => {
 
-  // MENERIMA DATA ESP32
-  if (req.method === "POST" && req.url === "/api/esp32") {
+  // STREAM REALTIME UNTUK DASHBOARD (SSE)
+  if (req.method === "GET" && req.url === "/api/events") {
 
-    const ip = (req.socket.remoteAddress || "")
-      .replace("::ffff:", "");
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-store",
+      "Connection": "keep-alive",
+      "X-Accel-Buffering": "no"
+    });
 
-    readJsonBody(req, res, data => {
-      handleEsp32Payload(data, ip, res);
+    res.write("retry: 2000\n\n");
+
+    res.write(
+      "data: " + JSON.stringify(buildSnapshot()) + "\n\n"
+    );
+
+    sseClients.add(res);
+
+    req.on("close", () => {
+
+      sseClients.delete(res);
     });
 
     return;
-  }
-
-  // PERINTAH UNTUK ESP32 (dipolling tiap 1 detik)
-  if (
-    req.method === "GET" &&
-    req.url === "/api/esp32/command"
-  ) {
-
-    return sendJson(res, 200, {
-      mode: scanMode,
-      single: singlePending,
-      seq: commandSeq
-    });
   }
 
   // PERINTAH DARI DASHBOARD
@@ -779,6 +1290,10 @@ const server = http.createServer((req, res) => {
         "seq=" + commandSeq
       );
 
+      publishCommand();
+
+      broadcastSnapshot();
+
       return sendJson(res, 200, {
         success: true,
         mode: scanMode,
@@ -791,45 +1306,34 @@ const server = http.createServer((req, res) => {
     return;
   }
 
-  // API DASHBOARD
+  // SNAPSHOT DASHBOARD (cadangan bila SSE terputus)
   if (req.method === "GET" && req.url === "/api/data") {
 
-    const online = latestData !== null &&
-      Date.now() - new Date(latestData.lastSeen).getTime()
-      < OFFLINE_TIMEOUT;
+    return sendJson(res, 200, buildSnapshot());
+  }
 
-    res.writeHead(200, {
-      "Content-Type": "application/json",
-      "Cache-Control": "no-store"
+  // RESET STATISTIK PEMBACAAN
+  if (req.method === "POST" && req.url === "/api/reset") {
+
+    totalPackets = 0;
+    totalReads = 0;
+    duplicateReads = 0;
+
+    activities = [];
+    tagIndex = new Map();
+
+    lastActivityAt = 0;
+    duplicateLogCount = 0;
+    lastDuplicateLogAt = 0;
+
+    console.log("[RESET] Statistik pembacaan dibersihkan");
+
+    broadcastSnapshot();
+
+    return sendJson(res, 200, {
+      success: true,
+      message: "Statistik pembacaan dibersihkan"
     });
-
-    return res.end(JSON.stringify({
-      online,
-
-      device: latestData?.device || null,
-      counter: latestData?.counter ?? null,
-      ip: latestData?.ip || null,
-      lastSeen: latestData?.lastSeen || null,
-
-      rfid: latestData?.rfid || "",
-      rssi: latestData?.rssi || "",
-      pc: latestData?.pc || "",
-      raw: latestData?.raw || "",
-      rfidLastSeen: latestData?.rfidLastSeen || null,
-
-      scanMode,
-      singlePending,
-      commandSeq,
-      commandUpdatedAt,
-      lastCommandResult,
-
-      deviceScanMode: latestData?.scan || null,
-      deviceCmdSeq: latestData?.cmdSeq ?? null,
-
-      totalPackets,
-      totalReads,
-      activities
-    }));
   }
 
   // HALAMAN DASHBOARD
@@ -850,16 +1354,50 @@ const server = http.createServer((req, res) => {
   res.end("Not Found");
 });
 
-// JALANKAN SERVER
-server.listen(PORT, "0.0.0.0", () => {
-  console.log("RSV RFID SERVER");
-  console.log("Port:", PORT);
-  console.log("Dashboard: http://localhost:" + PORT);
-  console.log("Endpoint data : POST /api/esp32");
-  console.log("Endpoint cmd  : GET  /api/esp32/command");
-  console.log("Endpoint ctrl : POST /api/control");
+// ==================================================
+// JALANKAN SEMUA LAYANAN
+// ==================================================
+
+async function startServices() {
+
+  // Broker harus siap sebelum bridge menyambung
+  await startMqttBroker();
+
+  startMqttBridge();
+
+  // Jaga stream SSE tetap hidup saat melewati proxy
+  setInterval(() => {
+
+    for (const client of sseClients) {
+      client.write(": ping\n\n");
+    }
+
+  }, SSE_PING_MS);
+
+  server.listen(PORT, "0.0.0.0", () => {
+    console.log("RSV RFID SERVER");
+    console.log("Dashboard      : http://localhost:" + PORT);
+    console.log("MQTT broker    : mqtt://<ip-komputer>:" + MQTT_PORT);
+    console.log("Topik telemetry: " + TOPIC_BASE + "/<device>/telemetry");
+    console.log("Topik status   : " + TOPIC_BASE + "/<device>/status");
+    console.log("Topik perintah : " + TOPIC_BASE + "/<device>/cmd");
+    console.log("Stream realtime: GET  /api/events");
+    console.log("Endpoint data  : GET  /api/data");
+    console.log("Endpoint ctrl  : POST /api/control");
+    console.log("Endpoint reset : POST /api/reset");
+  });
+}
+
+startServices().catch(error => {
+  console.error("Gagal menjalankan layanan:", error.message);
+
+  process.exit(1);
 });
 
 server.on("error", error => {
   console.error("SERVER ERROR:", error.message);
+
+  // Tanpa dashboard proses ini tidak berguna; hentikan agar
+  // bentrok port langsung terlihat alih-alih diam-diam jalan.
+  process.exit(1);
 });

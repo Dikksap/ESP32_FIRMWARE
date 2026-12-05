@@ -1,0 +1,1 @@
+ESP32 UHF RFID reader firmware paired with a Node.js dashboard server that controls scan modes (idle / multi / single) and receives tag telemetry over HTTP.

@@ -1,7 +1,7 @@
 #include "config_portal.h"
 
 #include <DNSServer.h>
-#include <HTTPClient.h>
+#include <PubSubClient.h>
 #include <WebServer.h>
 #include <WiFi.h>
 
@@ -43,7 +43,11 @@ void logRequest(const char* path) {
 
 String formSsid;
 String formPassword;
-String formUrl;
+String formHost;
+String formPort;
+String formUser;
+String formPass;
+String formTopic;
 
 // ----------------------------------------------
 // ESCAPE
@@ -153,7 +157,7 @@ String buildFormPage(
   String page = buildPageHeader("RSV RFID Setup");
 
   page += F("<h1>RSV RFID Setup</h1>");
-  page += F("<p class=\"sub\">Isi WiFi dan URL server, lalu simpan. Setelah terhubung ESP32 otomatis masuk mode scan.</p>");
+  page += F("<p class=\"sub\">Isi WiFi dan alamat broker MQTT, lalu simpan. Setelah terhubung ESP32 otomatis masuk mode scan.</p>");
 
   appendMessage(page, message, isError);
 
@@ -173,14 +177,35 @@ String buildFormPage(
   page += htmlEscape(formPassword);
   page += F("\">");
 
-  page += F("<label for=\"url\">URL Server</label>");
+  page += F("<label for=\"host\">Alamat Broker MQTT</label>");
   page += F("<div class=\"row\">");
-  page += F("<input id=\"url\" name=\"url\" maxlength=\"128\" placeholder=\"http://192.168.1.207:3000/api/esp32\" value=\"");
-  page += htmlEscape(formUrl);
+  page += F("<input id=\"host\" name=\"host\" maxlength=\"64\" placeholder=\"192.168.1.207\" value=\"");
+  page += htmlEscape(formHost);
   page += F("\" required>");
-  page += F("<button type=\"button\" id=\"testBtn\" onclick=\"testServer()\">Cek</button>");
+  page += F("<button type=\"button\" id=\"testBtn\" onclick=\"testBroker()\">Cek</button>");
   page += F("</div>");
-  page += F("<div class=\"hint\">Contoh: http://192.168.1.207:3000/api/esp32</div>");
+  page += F("<div class=\"hint\">IP komputer yang menjalankan server.js (broker MQTT port 1883)</div>");
+
+  page += F("<label for=\"port\">Port Broker</label>");
+  page += F("<input id=\"port\" name=\"port\" type=\"number\" min=\"1\" max=\"65535\" value=\"");
+  page += htmlEscape(formPort);
+  page += F("\">");
+
+  page += F("<label for=\"user\">Username MQTT (opsional)</label>");
+  page += F("<input id=\"user\" name=\"user\" maxlength=\"64\" value=\"");
+  page += htmlEscape(formUser);
+  page += F("\">");
+
+  page += F("<label for=\"mqttpass\">Password MQTT (opsional)</label>");
+  page += F("<input id=\"mqttpass\" name=\"mqttpass\" type=\"password\" maxlength=\"64\" value=\"");
+  page += htmlEscape(formPass);
+  page += F("\">");
+
+  page += F("<label for=\"topic\">Prefix Topik</label>");
+  page += F("<input id=\"topic\" name=\"topic\" maxlength=\"64\" placeholder=\"rsv/rfid\" value=\"");
+  page += htmlEscape(formTopic);
+  page += F("\" required>");
+  page += F("<div class=\"hint\">Data dikirim ke prefix/&lt;device&gt;/telemetry</div>");
   page += F("<div id=\"testResult\" class=\"msg\" style=\"display:none;margin-top:10px\"></div>");
 
   page += F("<button class=\"primary\" type=\"submit\">Simpan &amp; Hubungkan</button>");
@@ -201,20 +226,24 @@ String buildFormPage(
   page += F("}).catch(function(){s.innerHTML='<option>Gagal memindai WiFi</option>';});}");
   page += F("function pickSsid(){var s=document.getElementById('ssidList');");
   page += F("if(s.value){document.getElementById('ssid').value=s.value;}}");
-  page += F("function testServer(){");
+  page += F("function testBroker(){");
   page += F("var box=document.getElementById('testResult');");
   page += F("var btn=document.getElementById('testBtn');");
   page += F("var body='ssid='+encodeURIComponent(document.getElementById('ssid').value);");
   page += F("body+='&password='+encodeURIComponent(document.getElementById('password').value);");
-  page += F("body+='&url='+encodeURIComponent(document.getElementById('url').value);");
-  page += F("box.style.display='block';box.className='msg';box.textContent='Menguji koneksi ke server, tunggu...';");
+  page += F("body+='&host='+encodeURIComponent(document.getElementById('host').value);");
+  page += F("body+='&port='+encodeURIComponent(document.getElementById('port').value);");
+  page += F("body+='&user='+encodeURIComponent(document.getElementById('user').value);");
+  page += F("body+='&mqttpass='+encodeURIComponent(document.getElementById('mqttpass').value);");
+  page += F("body+='&topic='+encodeURIComponent(document.getElementById('topic').value);");
+  page += F("box.style.display='block';box.className='msg';box.textContent='Menguji koneksi ke broker, tunggu...';");
   page += F("btn.disabled=true;");
   page += F("fetch('/test',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:body})");
   page += F(".then(function(r){return r.json()})");
   page += F(".then(function(d){box.className='msg '+(d.ok?'ok':'error');box.textContent=d.message;btn.disabled=false;})");
   page += F(".catch(function(){box.className='msg error';box.textContent='Gagal menguji koneksi';btn.disabled=false;});}");
   page += F("function resetConfig(){");
-  page += F("if(!confirm('Hapus konfigurasi WiFi dan URL server?')){return;}");
+  page += F("if(!confirm('Hapus konfigurasi WiFi dan broker MQTT?')){return;}");
   page += F("var f=document.createElement('form');f.method='POST';f.action='/reset';");
   page += F("document.body.appendChild(f);f.submit();}");
   page += F("</script>");
@@ -258,13 +287,23 @@ void resetFormFromConfig() {
 
     formSsid = portalConfig->ssid;
     formPassword = portalConfig->wifiPassword;
-    formUrl = portalConfig->serverUrl;
+
+    formHost = portalConfig->mqttHost;
+    formPort = String(portalConfig->mqttPort);
+    formUser = portalConfig->mqttUser;
+    formPass = portalConfig->mqttPassword;
+    formTopic = portalConfig->topicBase;
 
   } else {
 
     formSsid = "";
     formPassword = "";
-    formUrl = "";
+
+    formHost = "";
+    formPort = String(CONFIG_DEFAULT_MQTT_PORT);
+    formUser = "";
+    formPass = "";
+    formTopic = CONFIG_DEFAULT_TOPIC_BASE;
   }
 }
 
@@ -405,59 +444,147 @@ bool connectCandidate(
 }
 
 // ----------------------------------------------
-// UJI KONEKSI KE SERVER
+// BANTUAN FORM
 // ----------------------------------------------
 
-bool probeServer(
-  const String& url,
-  int& httpCode,
+// Port kosong memakai default broker; nilai tidak valid
+// dikembalikan sebagai 0 agar isValid() menolaknya.
+uint16_t parsePort(const String& value) {
+
+  String text = value;
+  text.trim();
+
+  if (text.length() == 0) {
+    return CONFIG_DEFAULT_MQTT_PORT;
+  }
+
+  const long port = text.toInt();
+
+  if (port <= 0 || port > 65535) {
+    return 0;
+  }
+
+  return (uint16_t)port;
+}
+
+void readFormFields() {
+
+  formSsid = portalServer.arg("ssid");
+  formSsid.trim();
+
+  formPassword = portalServer.arg("password");
+
+  formHost = portalServer.arg("host");
+  formHost.trim();
+
+  formPort = portalServer.arg("port");
+  formPort.trim();
+
+  formUser = portalServer.arg("user");
+  formUser.trim();
+
+  formPass = portalServer.arg("mqttpass");
+
+  formTopic = portalServer.arg("topic");
+  formTopic.trim();
+}
+
+AppConfig candidateFromForm() {
+
+  AppConfig candidate;
+
+  candidate.ssid = formSsid;
+  candidate.wifiPassword = formPassword;
+
+  candidate.mqttHost = formHost;
+  candidate.mqttPort = parsePort(formPort);
+  candidate.mqttUser = formUser;
+  candidate.mqttPassword = formPass;
+
+  candidate.topicBase = formTopic;
+
+  if (candidate.topicBase.length() == 0) {
+    candidate.topicBase = CONFIG_DEFAULT_TOPIC_BASE;
+  }
+
+  return candidate;
+}
+
+// ----------------------------------------------
+// UJI KONEKSI KE BROKER MQTT
+// ----------------------------------------------
+
+String mqttStateText(int state) {
+
+  switch (state) {
+
+    case -4: return "timeout";
+    case -3: return "koneksi hilang";
+    case -2: return "gagal konek TCP";
+    case -1: return "terputus";
+    case 1:  return "protokol salah";
+    case 2:  return "client id ditolak";
+    case 3:  return "broker tidak tersedia";
+    case 4:  return "username/password salah";
+    case 5:  return "tidak diizinkan";
+    default: return "tidak diketahui";
+  }
+}
+
+bool probeBroker(
+  const AppConfig& candidate,
+  int& state,
   String& message
 ) {
 
-  HTTPClient http;
+  WiFiClient net;
+  PubSubClient client(net);
 
-  if (!http.begin(url)) {
+  client.setServer(candidate.mqttHost.c_str(), candidate.mqttPort);
+  client.setSocketTimeout(5);
 
-    httpCode = 0;
-    message = "URL server tidak valid";
+  String clientId = "rsv-portal-check-";
+  clientId += String((uint32_t)ESP.getEfuseMac(), HEX);
 
-    return false;
-  }
+  Serial.printf(
+    "[PORTAL] Uji broker %s:%u\n",
+    candidate.mqttHost.c_str(),
+    (unsigned int)candidate.mqttPort
+  );
 
-  http.setTimeout(5000);
-  http.setConnectTimeout(5000);
+  const bool connected = candidate.mqttUser.length() > 0
+    ? client.connect(
+        clientId.c_str(),
+        candidate.mqttUser.c_str(),
+        candidate.mqttPassword.c_str()
+      )
+    : client.connect(clientId.c_str());
 
-  Serial.print("[PORTAL] Uji server: ");
-  Serial.println(url);
+  state = client.state();
 
-  httpCode = http.GET();
+  if (connected) {
 
-  http.end();
+    client.disconnect();
 
-  if (httpCode > 0) {
-
-    message = "Server terjangkau (HTTP ";
-    message += String(httpCode);
+    message = "Broker MQTT terjangkau (";
+    message += candidate.mqttHost;
+    message += ":";
+    message += String(candidate.mqttPort);
     message += ")";
 
-    Serial.printf(
-      "[PORTAL] Server merespon HTTP %d\n",
-      httpCode
-    );
+    Serial.println("[PORTAL] Broker merespon CONNACK");
 
     return true;
   }
 
-  const String errorText =
-    HTTPClient::errorToString(httpCode);
-
-  message = "Server tidak merespon (";
-  message += errorText;
+  message = "Broker tidak merespon (";
+  message += mqttStateText(state);
   message += ")";
 
   Serial.printf(
-    "[PORTAL] Server tidak merespon: %s\n",
-    errorText.c_str()
+    "[PORTAL] Broker gagal: state %d (%s)\n",
+    state,
+    mqttStateText(state).c_str()
   );
 
   return false;
@@ -478,18 +605,9 @@ void handleSave() {
     return;
   }
 
-  formSsid = portalServer.arg("ssid");
-  formSsid.trim();
+  readFormFields();
 
-  formPassword = portalServer.arg("password");
-
-  formUrl = portalServer.arg("url");
-  formUrl.trim();
-
-  AppConfig candidate;
-  candidate.ssid = formSsid;
-  candidate.wifiPassword = formPassword;
-  candidate.serverUrl = formUrl;
+  AppConfig candidate = candidateFromForm();
 
   if (!candidate.isValid()) {
 
@@ -497,7 +615,7 @@ void handleSave() {
       200,
       "text/html",
       buildFormPage(
-        "Data belum valid. SSID wajib diisi dan URL server harus diawali http:// atau https://",
+        "Data belum valid. SSID wajib diisi, alamat broker berupa IP/hostname, port 1-65535, dan prefix topik tanpa wildcard.",
         true
       )
     );
@@ -553,26 +671,17 @@ void handleTest() {
 
   logRequest("/test");
 
-  formSsid = portalServer.arg("ssid");
-  formSsid.trim();
+  readFormFields();
 
-  formPassword = portalServer.arg("password");
-
-  formUrl = portalServer.arg("url");
-  formUrl.trim();
-
-  AppConfig candidate;
-  candidate.ssid = formSsid;
-  candidate.wifiPassword = formPassword;
-  candidate.serverUrl = formUrl;
+  AppConfig candidate = candidateFromForm();
 
   String message;
   bool ok = false;
-  int httpCode = 0;
+  int state = 0;
 
   if (!candidate.isValid()) {
 
-    message = "Data belum lengkap. Isi SSID dan URL server (http:// atau https://).";
+    message = "Data belum lengkap. Isi SSID, alamat broker, dan port yang valid.";
 
   } else {
 
@@ -584,9 +693,9 @@ void handleTest() {
 
     } else {
 
-      ok = probeServer(
-        candidate.serverUrl,
-        httpCode,
+      ok = probeBroker(
+        candidate,
+        state,
         message
       );
     }
@@ -597,8 +706,8 @@ void handleTest() {
 
   json += F("{\"ok\":");
   json += ok ? F("true") : F("false");
-  json += F(",\"httpCode\":");
-  json += String(httpCode);
+  json += F(",\"state\":");
+  json += String(state);
   json += F(",\"ip\":\"");
   json += WiFi.localIP().toString();
   json += F("\",\"message\":\"");
@@ -617,9 +726,15 @@ void handleReset() {
   ConfigStore::clear();
 
   if (portalConfig != nullptr) {
+
     portalConfig->ssid = "";
     portalConfig->wifiPassword = "";
-    portalConfig->serverUrl = "";
+
+    portalConfig->mqttHost = "";
+    portalConfig->mqttPort = CONFIG_DEFAULT_MQTT_PORT;
+    portalConfig->mqttUser = "";
+    portalConfig->mqttPassword = "";
+    portalConfig->topicBase = CONFIG_DEFAULT_TOPIC_BASE;
   }
 
   resetFormFromConfig();

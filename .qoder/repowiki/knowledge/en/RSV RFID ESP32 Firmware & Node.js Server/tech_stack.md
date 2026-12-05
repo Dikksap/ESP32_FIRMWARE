@@ -1,0 +1,1 @@
+ESP32 Arduino framework (WiFi, HTTPClient, Wire, LiquidCrystal_I2C, ArduinoJson v7) built with PlatformIO (`platformio.ini`, env `esp32dev`); Node.js native `http` module for the server; PlatformIO post-script `scripts/pio_fix_intellisense.py` hooks the CompilationDatabase builder to run `scripts/fix_compile_commands.py` and prune missing include paths for VS Code IntelliSense.

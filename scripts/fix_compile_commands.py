@@ -12,7 +12,8 @@ where the response file contains hundreds of
 The VS Code C/C++ extension does not support response files, -iprefix or
 -iwithprefixbefore, so every ESP-IDF header becomes "cannot open source
 file".  This script expands the response file and turns the prefix options
-into ordinary -I entries, then stores the command as an `arguments` array.
+into ordinary -I entries, drops -I paths that do not exist, then stores the
+command as an `arguments` array.
 
 Usage:
     python3 scripts/fix_compile_commands.py [path/to/compile_commands.json]
@@ -113,6 +114,54 @@ def absolutize_include_paths(args: list[str], directory: str) -> list[str]:
     return result
 
 
+_dropped_includes = 0
+
+
+def prune_missing_includes(args: list[str], directory: str) -> list[str]:
+    """Drop -I/-isystem entries whose directory does not exist on disk.
+
+    The ESP-IDF 5.5 flags file lists a couple of include directories that the
+    package does not actually contain (`include/esp_system/port/soc`,
+    `include/espressif__esp_matter/.../bluedroid`).  gcc ignores them, but VS
+    Code reports "Cannot find" for each one, so they are removed here.
+    """
+    global _dropped_includes
+
+    result: list[str] = []
+    removed = 0
+    i = 0
+    while i < len(args):
+        arg = args[i]
+
+        if arg in ("-I", "-isystem") and i + 1 < len(args):
+            path = args[i + 1]
+            if not os.path.isabs(path):
+                path = os.path.join(directory, path)
+            if os.path.isdir(path):
+                result.extend([arg, args[i + 1]])
+            else:
+                removed += 1
+            i += 2
+            continue
+
+        if arg.startswith("-I") and len(arg) > 2:
+            path = arg[2:]
+            if not os.path.isabs(path):
+                path = os.path.join(directory, path)
+            if os.path.isdir(path):
+                result.append(arg)
+            else:
+                removed += 1
+            i += 1
+            continue
+
+        result.append(arg)
+        i += 1
+
+    _dropped_includes += removed
+    return result
+
+
 def convert_entry(entry: dict) -> dict:
     directory = entry.get("directory") or os.getcwd()
 
@@ -124,6 +173,7 @@ def convert_entry(entry: dict) -> dict:
     args = expand_response_files(args, directory)
     args = prefix_to_include(args)
     args = absolutize_include_paths(args, directory)
+    args = prune_missing_includes(args, directory)
 
     entry = dict(entry)
     entry.pop("command", None)
@@ -154,9 +204,12 @@ def main() -> int:
         json.dump(converted, fh, indent=4)
 
     inc = sum(1 for e in converted for a in e.get("arguments", []) if a.startswith("-I"))
+    dropped = ""
+    if _dropped_includes:
+        dropped = f", dropped {_dropped_includes} missing include dir(s)"
     print(
         f"fix_compile_commands: converted {len(converted)} entries, "
-        f"{inc} -I paths"
+        f"{inc} -I paths{dropped}"
     )
     return 0
 
