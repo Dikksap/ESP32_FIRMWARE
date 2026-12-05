@@ -1,0 +1,1 @@
+ESP32 UHF RFID reader firmware plus a Node.js dashboard that embeds an MQTT broker, serves a live HTML dashboard, and drives single/multi/idle scan control over MQTT.

@@ -1,0 +1,6 @@
+- Scan control is modelled as a three-state machine (`idle` | `multi` | `singlePending`) on the server and mirrored as `SCAN_IDLE` / `SCAN_MULTI` plus `singlePending` on the ESP32, with an incrementing `commandSeq` used to make commands idempotent and to ACK single-scan completion.
+- All JSON payloads from the ESP32 are parsed defensively: `typeof data === 'object' && !Array.isArray(data)` checks guard against malformed messages before any field access.
+- HTTP responses go through the shared `sendJson(res, statusCode, payload)` helper rather than ad-hoc `res.writeHead`/`res.end` calls, ensuring consistent `Content-Type: application/json` and `Cache-Control: no-store` headers.
+- Realtime dashboard state is exposed as a single `buildSnapshot()` object pushed over SSE and served on `/api/data`, so polling and push channels always render identical data.
+- Duplicate-tag suppression is implemented as a bounded ring buffer with per-entry timestamps and a fixed TTL (`EPC_DUPLICATE_TTL = 5000 ms`, `EPC_FILTER_SLOTS = 16`) on the ESP32, and a `Map` with a `SERVER_DEDUPE_MS` window on the server.
+- Constants for hardware limits (UART buffer sizes, baud rate, frame overhead, EPC length bounds, MQTT timeouts) are declared as `#define` constants near their usage site in `main.cpp` instead of being scattered inside functions.

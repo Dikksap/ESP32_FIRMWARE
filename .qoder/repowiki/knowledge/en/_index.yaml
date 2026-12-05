@@ -3,11 +3,11 @@ schema_version: 1
 locale: en-US
 branch: master
 nodes_managed: true
-exported_at: "2026-12-04T18:55:49Z"
+exported_at: "2026-12-05T08:59:46Z"
 modules:
     "":
-        dir_name: RSV RFID ESP32 Firmware & Node.js Server
-        title: RSV RFID ESP32 Firmware & Node.js Server
+        dir_name: RSV RFID Monitor — ESP32 + Node.js Dashboard
+        title: RSV RFID Monitor — ESP32 + Node.js Dashboard
         scope: []
         source_files: []
         children: []

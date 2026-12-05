@@ -1,1 +1,0 @@
-Build and generate the compile database with `pio run -t compiledb`; the PlatformIO `post:` script `scripts/pio_fix_intellisense.py` then runs `scripts/fix_compile_commands.py` to rewrite `compile_commands.json` so VS Code IntelliSense works. The converter can also be invoked directly: `python3 scripts/fix_compile_commands.py [path/to/compile_commands.json]`.

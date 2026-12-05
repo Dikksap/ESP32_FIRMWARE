@@ -1,0 +1,1 @@
+Run the dashboard with `npm install && npm start` (listens on `PORT` default 3000, MQTT broker on `MQTT_PORT` default 1883). Build/flash ESP32 with `pio run -t upload`; generate IDE index with `pio run -t compiledb` which triggers `scripts/pio_fix_intellisense.py` to expand IDF response-file flags into plain `-I` paths.
