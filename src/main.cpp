@@ -2423,6 +2423,16 @@ void enterScanMode() {
 // MODE KONFIGURASI
 // ==================================================
 
+// Bila Wi-Fi gagal saat boot, perangkat menetap di mode
+// CONFIG. Setelah AP menganggur selama batas ini tanpa
+// ada ponsel yang terhubung, perangkat restart agar Wi-Fi
+// dicoba ulang dan mode SCAN bisa dicapai tanpa menekan
+// tombol. Timer dipegang ulang selama masih ada client AP.
+
+const unsigned long CONFIG_IDLE_RESTART = 180000;
+
+unsigned long configIdleSince = 0;
+
 void enterConfigMode() {
 
   Serial.println("[MODE] Masuk mode KONFIGURASI");
@@ -2432,6 +2442,8 @@ void enterConfigMode() {
   mqttDisconnect();
 
   currentMode = MODE_CONFIG;
+
+  configIdleSince = millis();
 
   lcd.clear();
 
@@ -2649,6 +2661,26 @@ void loop() {
     loopConfigPortal();
     updateConfigLCD();
     checkSetupButton();
+
+    // Keluar dari mode CONFIG bila AP menganggur terlalu
+    // lama dan konfigurasi tersimpan sudah lengkap. Client
+    // portal yang sedang terhubung menahan restart.
+
+    if (WiFi.softAPgetStationNum() > 0) {
+
+      configIdleSince = millis();
+
+    } else if (
+      config.isValid() &&
+      millis() - configIdleSince >= CONFIG_IDLE_RESTART
+    ) {
+
+      Serial.println(
+        "[MODE] AP menganggur, restart untuk mencoba Wi-Fi lagi"
+      );
+
+      ESP.restart();
+    }
 
     return;
   }
