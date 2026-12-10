@@ -944,11 +944,17 @@ void updateLCD() {
 
     case 3:
 
+      // EPC ditampilkan utuh: 16 karakter pertama di baris
+      // atas, sisanya di baris bawah. Label "LAST EPC"
+      // dilepas agar EPC 24 karakter tetap terbaca penuh.
+
       lcd.setCursor(0, 0);
-      lcd.print("LAST EPC:");
+      lcd.print(lastEPC.substring(0, 16));
 
       lcd.setCursor(0, 1);
-      lcd.print(lastEPC.substring(0, 16));
+      lcd.print(
+        lastEPC.substring(min(16, (int)lastEPC.length()))
+      );
 
       break;
 
