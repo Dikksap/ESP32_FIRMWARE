@@ -40,7 +40,14 @@ let lastDuplicateLogAt = 0;
 
 let scanMode = "idle";         // "idle" | "multi"
 let singlePending = false;     // trigger single scan sekali jalan
-let commandSeq = 0;            // bertambah setiap perintah dashboard
+
+// Nomor perintah dimulai dari detik epoch, bukan 0. Perangkat
+// menolak seq yang sama dengan seq terakhirnya, sehingga seq
+// yang kembali ke 0 setelah server restart bisa diabaikan.
+// Nilai epoch masih muat di uint32_t sampai tahun 2106.
+
+let commandSeq = Math.floor(Date.now() / 1000);
+
 let commandUpdatedAt = null;
 let lastCommandResult = "";
 
