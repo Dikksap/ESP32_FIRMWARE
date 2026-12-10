@@ -1104,6 +1104,13 @@ bool publishTelemetry(
 
   doc["device"] = "ESP32-DEVKIT-V1";
   doc["deviceId"] = deviceId;
+
+  // Alamat IP dipakai halaman device di aplikasi web.
+  // Baris ini hanya tercapai saat WiFi terhubung, jadi
+  // nilainya adalah IP station yang sedang aktif.
+
+  doc["ip"] = WiFi.localIP().toString();
+
   doc["status"] = "online";
   doc["counter"] = counter;
   doc["rfid"] = epc;
