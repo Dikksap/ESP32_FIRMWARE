@@ -272,6 +272,24 @@ void resetEpcFilter() {
   epcFilterNext = 0;
 }
 
+// Mengeluarkan satu EPC dari filter tanpa menyentuh slot
+// lain. Dipakai saat publish gagal agar tag yang masih
+// berada di depan reader dicoba kirim lagi pada frame
+// berikutnya, bukan ditahan sampai TTL habis.
+
+void forgetEpc(const String& epc) {
+
+  for (uint8_t i = 0; i < EPC_FILTER_SLOTS; i++) {
+
+    if (epcFilterTag[i] == epc) {
+
+      epcFilterTag[i] = "";
+
+      epcFilterTime[i] = 0;
+    }
+  }
+}
+
 bool isDuplicateEpc(const String& epc) {
 
   const unsigned long now = millis();
@@ -1695,13 +1713,22 @@ void processFrame(
 
     // KIRIM KE SERVER (hanya EPC yang sudah lolos validasi)
 
-    publishTelemetry(
-      epc,
-      rssi,
-      pc,
-      rawFrame,
-      "tag"
-    );
+    // Bila publish gagal (broker/WiFi putus), EPC dikeluarkan
+    // dari filter duplikat dan counter dikembalikan supaya tag
+    // yang masih terbaca dikirim ulang di frame berikutnya.
+
+    if (!publishTelemetry(
+          epc,
+          rssi,
+          pc,
+          rawFrame,
+          "tag"
+        )) {
+
+      forgetEpc(epc);
+
+      counter--;
+    }
 
     singleScanActive = false;
 
