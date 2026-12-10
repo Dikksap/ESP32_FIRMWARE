@@ -1335,6 +1335,12 @@ void applyServerCommand(
     singlePending = false;
     singleScanActive = false;
 
+    // Perintah baru dengan seq baru selalu memulai sesi
+    // multi scan baru, sehingga EPC yang masih tercatat dari
+    // sesi sebelumnya harus dilupakan agar terkirim lagi.
+
+    resetEpcFilter();
+
     if (!alreadyMulti) {
       startMultiInventory();
     }
